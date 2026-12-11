@@ -1,23 +1,23 @@
 {
-  "version": "1.4.0",
-  "release_name": "v1.4.0",
-  "release_url": "https://github.com/dragonMaLong/unified-bet-analysis/releases/tag/v1.4.0",
-  "download_url": "https://github.com/dragonMaLong/unified-bet-analysis/releases/download/v1.4.0/BET-DragonScience.exe",
+  "version": "1.4.1",
+  "release_name": "v1.4.1",
+  "release_url": "https://github.com/dragonMaLong/unified-bet-analysis/releases/tag/v1.4.1",
+  "download_url": "https://github.com/dragonMaLong/unified-bet-analysis/releases/download/v1.4.1/BET-DragonScience.exe",
   "gitee_source_name": "Gitee",
-  "gitee_release_url": "https://gitee.com/dragonMalong/unified-bet-analysis/releases/tag/v1.4.0",
-  "gitee_download_url": "https://gitee.com/dragonMalong/unified-bet-analysis/releases/download/v1.4.0/BET-DragonScience.exe",
+  "gitee_release_url": "https://gitee.com/dragonMalong/unified-bet-analysis/releases/tag/v1.4.1",
+  "gitee_download_url": "https://gitee.com/dragonMalong/unified-bet-analysis/releases/download/v1.4.1/BET-DragonScience.exe",
   "github_source_name": "GitHub",
-  "github_release_url": "https://github.com/dragonMaLong/unified-bet-analysis/releases/tag/v1.4.0",
-  "github_download_url": "https://github.com/dragonMaLong/unified-bet-analysis/releases/download/v1.4.0/BET-DragonScience.exe",
+  "github_release_url": "https://github.com/dragonMaLong/unified-bet-analysis/releases/tag/v1.4.1",
+  "github_download_url": "https://github.com/dragonMaLong/unified-bet-analysis/releases/download/v1.4.1/BET-DragonScience.exe",
   "asset_name": "BET-DragonScience.exe",
-  "sha256": "9af0fc671b6cc98a9234886e16aa57565fd8337840e35f897ed5a4c26fc689c4",
+  "sha256": "096d9a2fe7cb890ae718f086a72cf564b61c22ff3933df673e164c6147267f7c",
   "platforms": {
     "windows-x64": {
       "asset_name": "BET-DragonScience.exe",
-      "download_url": "https://github.com/dragonMaLong/unified-bet-analysis/releases/download/v1.4.0/BET-DragonScience.exe",
-      "gitee_download_url": "https://gitee.com/dragonMalong/unified-bet-analysis/releases/download/v1.4.0/BET-DragonScience.exe",
-      "github_download_url": "https://github.com/dragonMaLong/unified-bet-analysis/releases/download/v1.4.0/BET-DragonScience.exe",
-      "sha256": "9af0fc671b6cc98a9234886e16aa57565fd8337840e35f897ed5a4c26fc689c4"
+      "download_url": "https://github.com/dragonMaLong/unified-bet-analysis/releases/download/v1.4.1/BET-DragonScience.exe",
+      "gitee_download_url": "https://gitee.com/dragonMalong/unified-bet-analysis/releases/download/v1.4.1/BET-DragonScience.exe",
+      "github_download_url": "https://github.com/dragonMaLong/unified-bet-analysis/releases/download/v1.4.1/BET-DragonScience.exe",
+      "sha256": "096d9a2fe7cb890ae718f086a72cf564b61c22ff3933df673e164c6147267f7c"
     },
     "macos-x64": {
       "asset_name": "BET-DragonScience-macos-x64.dmg",
@@ -34,6 +34,6 @@
       "sha256": "4f8ec5e3d13b126d97086d07b65fa9cf0238d13467761e2833f5058796e02538"
     }
   },
-  "published_at": "2026-11-26",
-  "release_notes": "解决了大家反馈的问题。"
+  "published_at": "2026-12-11",
+  "release_notes": "解决了若干bug"
 }
