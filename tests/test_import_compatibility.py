@@ -85,7 +85,7 @@ class JwgbRawImportTests(unittest.TestCase):
             result = load_file(path)
 
         self.assertEqual(result.method_options["format_family"], "JWGB APAS text RAW")
-        self.assertEqual(result.method_options["instrument_model"], "APAS1000_ZQ")
+        self.assertEqual(result.method_options["instrument_model"], "JWGB (RAW)")
         self.assertEqual(result.sample.sample_name, "K2861")
         self.assertEqual(result.sample.operator, "Test Operator")
         self.assertEqual(result.point_count, 6)

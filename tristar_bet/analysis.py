@@ -1743,7 +1743,7 @@ def _bsd_official_bjh_rows(
         return None
     if correction != "standard" or abs(float(open_pore_fraction)) > 1e-12:
         return None
-    if thickness_method not in {"halsey", "reference"}:
+    if thickness_method != "halsey":
         return None
     raw_rows = result.method_options.get(f"bsd_bjh_{phase}_rows")
     if not isinstance(raw_rows, list) or len(raw_rows) < 2:
@@ -1987,9 +1987,6 @@ def bjh_pore_distribution(
     bsd_bjh = _uses_bsd_defaults(result)
     jwgb_bjh = _uses_jwgb_defaults(result)
     arithmetic_interval_bjh = bsd_bjh or jwgb_bjh
-    if bsd_bjh and thickness_method == "reference":
-        thickness_method = "halsey"
-        thickness_params = dict(THICKNESS_METHOD_DEFAULT_PARAMS["halsey"])
     flex_bjh = _uses_micromeritics_flex_bjh_recalculation_defaults(result)
     flex_bjh_adsorption = flex_bjh and phase == "adsorption"
     kelvin_factor_nm = (

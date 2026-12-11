@@ -6,13 +6,16 @@
 RewriteEngine On
 RewriteCond expr "%{REQUEST_URI} == '/bet-telemetry/api/v1/events' && req('Content-Length') =~ /^[0-9]+$/ && req('Content-Length') -gt 65536"
 RewriteRule ^ - [R=413,END]
+# Files a user chose to send after a failed import: 8 MiB plus a little slack.
+RewriteCond expr "%{REQUEST_URI} == '/bet-telemetry/api/v1/failed-files' && req('Content-Length') =~ /^[0-9]+$/ && req('Content-Length') -gt 8389632"
+RewriteRule ^ - [R=413,END]
 
 # Backreferences are required: without one Apache appends the original URI.
 <Proxy "http://127.0.0.1:8765/">
     ProxySet connectiontimeout=3 timeout=30
 </Proxy>
 ProxyPassMatch "^/bet-stats(/summary)?/?$" "http://127.0.0.1:8765/admin$1"
-ProxyPassMatch "^/bet-telemetry/(api/v1/events|healthz)$" "http://127.0.0.1:8765/$1"
+ProxyPassMatch "^/bet-telemetry/(api/v1/events|api/v1/failed-files|healthz)$" "http://127.0.0.1:8765/$1"
 
 <LocationMatch "^/(bet-stats|bet-telemetry)(/|$)">
     ProxyAddHeaders Off
@@ -29,4 +32,9 @@ ProxyPassMatch "^/bet-telemetry/(api/v1/events|healthz)$" "http://127.0.0.1:8765
     Header always set X-Content-Type-Options "nosniff"
     # Limit request diagnostics for these new endpoints; existing site logging is untouched.
     LogLevel crit
+</LocationMatch>
+
+# Must follow the block above: the later section overrides its 64 KiB limit.
+<LocationMatch "^/bet-telemetry/api/v1/failed-files$">
+    LimitRequestBody 8389632
 </LocationMatch>

@@ -4,6 +4,7 @@ from tristar_bet import i18n
 from tristar_bet.i18n import tr
 
 import copy
+import json
 import os
 import math
 import re
@@ -83,6 +84,9 @@ from tristar_bet.ui.app_settings import (
 from tristar_bet.ui.native_import_picker import choose_import_files
 from tristar_bet.ui.usage_timer import UsageTimer
 from tristar_bet.telemetry import TelemetryClient, configured_endpoint
+from tristar_bet.import_fingerprint import import_failure_fingerprint
+from tristar_bet import failed_file_upload
+from urllib.parse import urlsplit
 from tristar_bet.ui.telemetry_settings import TelemetrySettingsDialog, startup_environment
 from tristar_bet.ui.plots import (
     ACTIVE_LINE_WIDTH,
@@ -144,6 +148,9 @@ AUTO_UPDATE_CHECK_DELAY_MS = 3000
 FIT_ANALYSIS_CACHE_LIMIT = 2048
 BJH_DISTRIBUTION_CACHE_LIMIT = 1024
 Signal = getattr(QtCore, "Signal", None) or getattr(QtCore, "pyqtSignal")
+
+
+MAX_IMPORT_FINGERPRINTS_PER_RUN = 20
 
 
 def _telemetry_instrument(result, parser: str) -> str:
@@ -2410,6 +2417,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._setting_dft_region = False
         self._checking_for_updates = False
         self._update_job: BackgroundNetworkJob | None = None
+        self._failed_file_job: BackgroundNetworkJob | None = None
         self._update_download_job: BackgroundNetworkJob | None = None
         self._update_progress_dialog: QtWidgets.QProgressDialog | None = None
         self._available_update_info: UpdateInfo | None = None
@@ -3006,30 +3014,144 @@ class MainWindow(QtWidgets.QMainWindow):
         started = time.monotonic()
         error_code = "none"
         result = None
+        failure: BaseException | None = None
         try:
             result = load_file(path)
             if result.point_count <= 0:
                 error_code = "no_points"
             return result
-        except OSError:
+        except OSError as exc:
             error_code = "io_error"
+            failure = exc
             raise
-        except (TriStarParseError, BELMasterParseError, ExcelParseError, ValueError):
+        except (TriStarParseError, BELMasterParseError, ExcelParseError, ValueError) as exc:
             error_code = "parse_error"
+            failure = exc
             raise
-        except Exception:
+        except Exception as exc:
             error_code = "unexpected_error"
+            failure = exc
             raise
         finally:
+            duration_ms = min(86400000, max(0, int((time.monotonic() - started) * 1000)))
             # Instrument family from the parsed file only (never names or paths);
             # unknown when the file could not be parsed.
             instrument = {"instrument": _telemetry_instrument(result, parser)} if result is not None else {}
+            fingerprint = {}
+            if error_code != "none":
+                fingerprint = MainWindow._import_failure_fingerprint(self, path, failure)
             self._record_telemetry(
                 "import_file", extension=extension, parser=parser,
                 status="success" if error_code == "none" else "failure", error_code=error_code,
-                duration_ms=min(86400000, max(0, int((time.monotonic() - started) * 1000))),
-                **instrument,
+                duration_ms=duration_ms,
+                **instrument, **fingerprint,
             )
+
+    def _import_failure_fingerprint(self, path: str, failure: BaseException | None) -> dict:
+        """Structure of a file that failed to import (no names, paths or values).
+
+        Each distinct structure is reported once per run, and only a few per run,
+        so importing a folder of similar files does not repeat it.
+        """
+        telemetry = getattr(self, "_telemetry", None)
+        if telemetry is None or not telemetry.enabled:
+            return {}
+        sent = self.__dict__.setdefault("_telemetry_fingerprints_sent", set())
+        if len(sent) >= MAX_IMPORT_FINGERPRINTS_PER_RUN:
+            return {}
+        try:
+            fingerprint = import_failure_fingerprint(path, failure)
+            if not fingerprint:
+                return {}
+            identity = json.dumps({key: value for key, value in fingerprint.items() if key != "size_kb"},
+                                  sort_keys=True)
+            if identity in sent:
+                return {}
+            sent.add(identity)
+            return {"fingerprint": fingerprint}
+        except Exception:
+            return {}
+
+    def _show_import_failures(self, errors: list[str], failed: list[tuple[str, str]]) -> None:
+        """Report files that were not loaded and offer to send them to the developer.
+
+        Nothing is uploaded unless the user presses the send button, and the dialog
+        says what that sends and where.
+        """
+        text = _with_import_contact("\n".join(errors))
+        try:
+            endpoint = failed_file_upload.upload_endpoint(configured_endpoint())
+        except Exception:
+            endpoint = ""
+        files = [(path, code) for path, code in failed if Path(path).is_file()]
+        files = files[:failed_file_upload.MAX_FILES_PER_SEND]
+        if not endpoint or not files:
+            QtWidgets.QMessageBox.warning(self, tr("部分文件未加载"), text)
+            return
+        box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, tr("部分文件未加载"), text,
+                                    QtWidgets.QMessageBox.NoButton, self)
+        box.setInformativeText(tr(
+            "点击“发送失败文件”会把未加载的 {0} 个文件原样上传到软件开发者的服务器（{1}），"
+            "用于修复导入问题。文件中包含样品名称和测量数据；不点击则不会发送。",
+            len(files), urlsplit(endpoint).hostname or "",
+        ))
+        send_button = box.addButton(tr("发送失败文件"), QtWidgets.QMessageBox.ActionRole)
+        box.setDefaultButton(box.addButton(QtWidgets.QMessageBox.Ok))
+        box.exec_()
+        if box.clickedButton() is send_button:
+            self._send_failed_files(endpoint, files)
+
+    def _send_failed_files(self, endpoint: str, files: list[tuple[str, str]]) -> None:
+        if self._failed_file_job is not None and self._failed_file_job.is_running():
+            QtWidgets.QMessageBox.information(self, tr("发送失败文件"), tr("上一批文件还在发送，请稍后再试。"))
+            return
+        try:
+            install_id, session_id = self._telemetry.identity if self._telemetry is not None else (None, None)
+        except Exception:
+            install_id = session_id = None
+        job = BackgroundNetworkJob(
+            lambda progress: failed_file_upload.send_failed_files(
+                endpoint, files, app_version=APP_VERSION, install_id=install_id, session_id=session_id,
+                progress=progress),
+            "bet-failed-file-upload",
+            len(files),
+        )
+        job.progress.connect(self._on_failed_file_progress)
+        job.finished.connect(self._on_failed_files_sent)
+        job.failed.connect(self._on_failed_files_error)
+        self._failed_file_job = job
+        self.statusBar().showMessage(tr("正在发送失败文件..."))
+        job.start()
+
+    def _on_failed_file_progress(self, index: int, total: int) -> None:
+        self.statusBar().showMessage(tr("正在发送失败文件（{0}/{1}）...", index + 1, total))
+
+    def _on_failed_files_sent(self, not_sent: list, total: int) -> None:
+        self._failed_file_job = None
+        self.statusBar().clearMessage()
+        if not not_sent:
+            QtWidgets.QMessageBox.information(
+                self, tr("发送失败文件"), tr("已发送 {0} 个文件，感谢反馈。开发者会据此修复导入问题。", total))
+            return
+        reasons = {
+            failed_file_upload.TOO_LARGE: tr("文件超过 8 MB"),
+            failed_file_upload.UNREADABLE: tr("无法读取文件"),
+            failed_file_upload.EMPTY: tr("文件为空"),
+            failed_file_upload.BUSY: tr("服务器暂时无法接收"),
+            failed_file_upload.REFUSED: tr("服务器未接收"),
+            failed_file_upload.NETWORK: tr("网络连接失败"),
+        }
+        lines = [f"{Path(path).name}: {reasons.get(reason, reasons[failed_file_upload.NETWORK])}"
+                 for path, reason in not_sent]
+        QtWidgets.QMessageBox.warning(
+            self, tr("发送失败文件"),
+            _with_import_contact(tr("已发送 {0} 个文件，以下 {1} 个未能发送：\n", total - len(not_sent), len(not_sent))
+                                 + "\n".join(lines)))
+
+    def _on_failed_files_error(self, _message: str, _total: int) -> None:
+        self._failed_file_job = None
+        self.statusBar().clearMessage()
+        QtWidgets.QMessageBox.warning(self, tr("发送失败文件"), _with_import_contact(tr("文件未能发送。")))
 
     def _auto_check_for_updates(self) -> None:
         self.check_for_updates(manual=False)
@@ -5940,6 +6062,7 @@ class MainWindow(QtWidgets.QMainWindow):
         existing_by_key = {self._path_key(result.header.file_path): result for result in self.results}
         new_results = []
         errors = []
+        failed: list[tuple[str, str]] = []
         imported_new = False
         seen_keys: set[str] = set()
         for path in paths:
@@ -5955,15 +6078,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 result = self._load_file_with_telemetry(path)
             except (OSError, TriStarParseError, BELMasterParseError, ExcelParseError, ValueError) as exc:
                 errors.append(f"{Path(path).name}: {exc}")
+                failed.append((str(path), "io_error" if isinstance(exc, OSError) else "parse_error"))
                 continue
             if result.point_count <= 0:
                 errors.append(f"{Path(path).name}: {_no_isotherm_message(result)}")
+                failed.append((str(path), "no_points"))
                 continue
             new_results.append(result)
             imported_new = True
 
         if errors:
-            QtWidgets.QMessageBox.warning(self, tr("部分文件未加载"), _with_import_contact("\n".join(errors)))
+            self._show_import_failures(errors, failed)
         if not new_results:
             return
 
@@ -6007,19 +6132,22 @@ class MainWindow(QtWidgets.QMainWindow):
     def load_files(self, paths: Iterable[str], *, replace: bool) -> None:
         parsed = []
         errors = []
+        failed: list[tuple[str, str]] = []
         for path in paths:
             try:
                 result = self._load_file_with_telemetry(path)
             except (OSError, TriStarParseError, BELMasterParseError, ExcelParseError, ValueError) as exc:
                 errors.append(f"{Path(path).name}: {exc}")
+                failed.append((str(path), "io_error" if isinstance(exc, OSError) else "parse_error"))
                 continue
             if result.point_count <= 0:
                 errors.append(f"{Path(path).name}: {_no_isotherm_message(result)}")
+                failed.append((str(path), "no_points"))
                 continue
             parsed.append(result)
 
         if errors:
-            QtWidgets.QMessageBox.warning(self, tr("部分文件未加载"), _with_import_contact("\n".join(errors)))
+            self._show_import_failures(errors, failed)
         if not parsed:
             return
 

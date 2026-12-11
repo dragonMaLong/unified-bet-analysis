@@ -96,7 +96,7 @@ class JwgbRawParser:
         free_space = FreeSpaceInfo(None, None, None, None, None, None, None, None, "not_exported_by_jwgb_raw")
         method_options: dict[str, object] = {
             "instrument_manufacturer": "JWGB",
-            "instrument_model": "APAS1000_ZQ",
+            "instrument_model": "JWGB (RAW)",  # the RAW export does not record the instrument model
             "instrument_software": "JWGB RAW export",
             "format_family": "JWGB APAS text RAW",
             "jwgb_raw_import": True,

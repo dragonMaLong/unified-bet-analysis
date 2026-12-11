@@ -395,6 +395,48 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class ImportFailureFingerprintTests(_ServerFixture):
+    """Failed imports are listed with the vocabulary-restricted structure the client attached."""
+
+    FINGERPRINT = {"site": "excel_import:parse:105", "exc": "ExcelParseError", "size_kb": 135, "head": "binary",
+                   "magic": "d0cf11e0a1b11ae1", "markers": ["BSD-PS2", "FWR-3.20"], "sheet_count": 13,
+                   "sheets": ["等温线p比p0报告"], "headers": ["p/bar | p/p0 | ∑v(stp)/(ml/g) | t/(h:m)"]}
+
+    def failure(self, **data):
+        return self.event("import_file", status="failure", error_code="parse_error", extension="xls",
+                          parser="excel", **data)
+
+    def test_failures_are_listed_newest_first_with_and_without_fingerprint(self):
+        old = self.failure()
+        old["occurred_at"] = "2026-10-29T11:00:00Z"
+        new = self.failure(fingerprint=self.FINGERPRINT)
+        self.assertEqual(self.client.post("/api/v1/events", json=self.batch([old, new, self.event("import_file")]))
+                         .status_code, 200)
+        summary = self.client.get("/admin/summary", headers=self.auth).json
+        rows = summary["import_failures"]
+        self.assertEqual([row["fingerprint"] for row in rows], [self.FINGERPRINT, None])
+        self.assertEqual((rows[0]["extension"], rows[0]["error_label"], rows[0]["parser_label"], rows[0]["head_label"]),
+                         ("xls", "无法解析", "Excel 报告", "二进制"))
+        self.assertEqual(rows[0]["user_id"], self.install_id[:8])
+        page = self.client.get("/admin", headers=self.auth).data.decode("utf-8")
+        for expected in ("导入失败明细", "excel_import:parse:105", "BSD-PS2，FWR-3.20", "等温线p比p0报告",
+                         "p/bar | p/p0 | ∑v(stp)/(ml/g) | t/(h:m)", "d0cf11e0a1b11ae1", "旧版客户端，未上报文件结构"):
+            self.assertIn(expected, page)
+        self.assertNotIn(self.install_id, page)
+
+    def test_free_text_or_misplaced_fingerprint_rejects_the_batch(self):
+        for bad in ({**self.FINGERPRINT, "sheets": ["SECRET sample 张三"]},
+                    {**self.FINGERPRINT, "headers": ["L260718 | p/p0"]},
+                    {**self.FINGERPRINT, "markers": ["SECRET-1"]},
+                    {**self.FINGERPRINT, "path": "C:/Users/SECRET"}, "SECRET", {}):
+            response = self.client.post("/api/v1/events", json=self.batch([self.failure(fingerprint=bad)]))
+            self.assertEqual((response.status_code, response.json), (400, {"error": "invalid_batch"}), bad)
+        success = self.event("import_file", fingerprint=self.FINGERPRINT)
+        self.assertEqual(self.client.post("/api/v1/events", json=self.batch([success])).status_code, 400)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM events")[0][0], 0)
+        self.assertEqual(self.client.get("/admin/summary", headers=self.auth).json["import_failures"], [])
+
+
 class SessionStatisticsTests(_ServerFixture):
     """The admin page lists one row per program run, newest first, with expandable details."""
 
@@ -402,6 +444,27 @@ class SessionStatisticsTests(_ServerFixture):
         batch = dict(schema_version=1, install_id=install_id, session_id=session_id, app_version=version, events=events)
         response = self.client.post("/api/v1/events", json=batch, environ_base={"REMOTE_ADDR": ip})
         self.assertEqual(response.status_code, 200, response.json)
+
+    def test_user_id_links_runs_of_one_installation_across_ips(self):
+        install, other = "3f2b8c1e-9a47-4d05-b6e2-7c81f0a4d9e3", "a1b2c3d4-9a47-4d05-b6e2-7c81f0a4d9e3"
+        self.post([self.event(when=self.now - 900)], session_id=str(uuid4()), install_id=install, ip="198.51.100.1")
+        self.post([self.event(when=self.now - 600)], session_id=str(uuid4()), install_id=install, ip="198.51.100.2")
+        self.post([self.event(when=self.now - 300)], session_id=str(uuid4()), install_id=other, ip="198.51.100.2")
+        every = self.client.get("/admin/summary", headers=self.auth).json
+        self.assertEqual([row["user_id"] for row in every["sessions"]], ["a1b2c3d4", "3f2b8c1e", "3f2b8c1e"])
+        self.assertIn("user=3f2b8c1e", every["sessions"][1]["user_query"])
+        one = self.client.get("/admin/summary?user=3F2B8C1E", headers=self.auth).json
+        self.assertEqual([row["ip"] for row in one["sessions"]], ["198.51.100.2", "198.51.100.1"])
+        self.assertEqual((one["filters"]["user"], one["filters"]["active"]), ("3f2b8c1e", True))
+        self.assertEqual(one["session_pagination"]["window_total"], 3)
+        both = self.client.get("/admin/summary?user=3f2b8c1e&ip=198.51.100.1", headers=self.auth).json
+        self.assertEqual(both["session_pagination"]["total"], 1)
+        for bad in ("user=xyz", "user=" + "a" * 37, "user=a&user=b"):
+            self.assertEqual(self.client.get("/admin/summary?" + bad, headers=self.auth).status_code, 400, bad)
+        page = self.client.get("/admin?user=3f2b8c1e", headers=self.auth).data.decode("utf-8")
+        self.assertIn('name="user" value="3f2b8c1e"', page)
+        self.assertIn(">3f2b8c1e</a>", page)
+        self.assertNotIn(install, page)
 
     def test_runs_are_rows_with_ip_environment_imports_and_duration(self):
         install = str(uuid4())

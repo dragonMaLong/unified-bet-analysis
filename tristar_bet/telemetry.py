@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,8 @@ MAX_QUEUE_EVENTS = 500
 MAX_QUEUE_AGE_SECONDS = 7 * 24 * 60 * 60
 MAX_STATE_BYTES = 1_000_000
 MAX_ACK_BYTES = 16_384
+# Events are batched up to this many serialized bytes, leaving room for the envelope.
+BATCH_EVENT_BYTES = MAX_BODY_BYTES - 4096
 NETWORK_TIMEOUT_SECONDS = 3.0
 RETRY_BASE_SECONDS = 5.0
 RETRY_MAX_SECONDS = 300.0
@@ -132,6 +135,27 @@ def _send_batch(endpoint: str, batch: dict, *, cancelled: threading.Event) -> se
     return set(accepted) & sent_ids
 
 
+def _event_bytes(event: dict) -> int:
+    return len(json.dumps(event, ensure_ascii=True, separators=(",", ":"))) + 1
+
+
+def _batch_entries(entries: list[dict]) -> list[dict]:
+    """Leading entries that fit one request (always at least the first)."""
+    chosen: list[dict] = []
+    used = 0
+    for entry in entries[:MAX_BATCH_EVENTS]:
+        size = _event_bytes(entry["event"])
+        if chosen and used + size > BATCH_EVENT_BYTES:
+            break
+        chosen.append(entry)
+        used += size
+    return chosen
+
+
+def _rejected_as_invalid(error: BaseException) -> bool:
+    return isinstance(error, urllib.error.HTTPError) and error.code == 400
+
+
 def _random_uuid(value: object) -> bool:
     try:
         return type(value) is str and UUID(value).version == 4 and str(UUID(value)) == value
@@ -208,6 +232,14 @@ class TelemetryClient:
     @property
     def endpoint(self) -> str:
         return self._endpoint
+
+    @property
+    def identity(self) -> tuple[str | None, str | None]:
+        """(installation ID, run ID) while statistics are on, else (None, None)."""
+        with self._condition:
+            if not self._active_locked():
+                return None, None
+            return self._install_id, self._session_id
 
     @property
     def pending_count(self) -> int:
@@ -421,6 +453,15 @@ class TelemetryClient:
                 except Exception:
                     pass
 
+    def _drop_fingerprints_locked(self, event_ids: set[str]) -> bool:
+        changed = False
+        for entry in self._queue:
+            event = entry["event"]
+            if event["event_id"] in event_ids and "fingerprint" in event.get("data", {}):
+                event["data"] = {key: value for key, value in event["data"].items() if key != "fingerprint"}
+                changed = True
+        return changed
+
     def _prune_locked(self) -> bool:
         cutoff = time.time() - MAX_QUEUE_AGE_SECONDS
         kept = [entry for entry in self._queue if _event_time(entry["event"]) >= cutoff]
@@ -455,22 +496,31 @@ class TelemetryClient:
                     self._condition.wait(timeout=delay)
                     continue
                 first = self._queue[0]
-                entries = [entry for entry in self._queue
-                           if (entry["session_id"], entry["app_version"]) == (first["session_id"], first["app_version"])][:MAX_BATCH_EVENTS]
+                entries = _batch_entries([
+                    entry for entry in self._queue
+                    if (entry["session_id"], entry["app_version"]) == (first["session_id"], first["app_version"])])
                 batch = {"schema_version": SCHEMA_VERSION, "install_id": self._install_id,
                          "session_id": first["session_id"], "app_version": first["app_version"],
                          "events": [entry["event"] for entry in entries]}
                 generation, cancelled = self._generation, self._cancelled
+            sent = {event["event_id"] for event in batch["events"]}
             try:
                 acknowledged = _send_batch(self._endpoint, batch, cancelled=cancelled)
-                sent = {event["event_id"] for event in batch["events"]}
                 acknowledged = set(acknowledged) & sent
-            except Exception:
+                rejected = False
+            except Exception as error:
                 acknowledged = set()
+                rejected = _rejected_as_invalid(error)
             with self._condition:
                 if self._closed:
                     return
                 if generation != self._generation or not self._active_locked():
+                    continue
+                if rejected and self._drop_fingerprints_locked(sent):
+                    # A server that predates import fingerprints rejects the whole
+                    # batch; resend the same events without them.
+                    self._save_locked()
+                    self._next_attempt = 0.0
                     continue
                 if acknowledged:
                     self._queue = [entry for entry in self._queue if entry["event"]["event_id"] not in acknowledged]

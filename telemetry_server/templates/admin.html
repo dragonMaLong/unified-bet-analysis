@@ -70,6 +70,9 @@
     dt { color: var(--muted); } dd { margin: 0; }
     .imports { margin-top: 10px; background: #fff; border: 1px solid var(--line); }
     .imports th, .imports td { padding: 6px 10px; font-size: 13px; }
+    .failures td { vertical-align: top; font-size: 13px; }
+    .failures .structure div { margin-bottom: 2px; overflow-wrap: anywhere; }
+    .failures code { font-size: 12px; }
     .bad { color: #c2410c; } .soft { color: var(--muted); }
     .inferred { color: var(--muted); font-size: 12px; margin-left: 4px; cursor: help; }
     .empty { padding: 18px; color: var(--muted); }
@@ -180,6 +183,10 @@
           <input type="text" name="ip" value="{{ f.ip }}" placeholder="点表格中的 IP 或输入" size="16" inputmode="decimal" aria-label="IP 筛选">
           {% if f.ip %}<a class="clear" href="{{ f.clear.ip }}" title="清除 IP 筛选" aria-label="清除 IP 筛选">×</a>{% endif %}
         </span>
+        <span class="field"><span class="field-label">用户ID</span>
+          <input type="text" name="user" value="{{ f.user }}" placeholder="点表格中的用户ID或输入" size="12" aria-label="用户ID 筛选">
+          {% if f.user %}<a class="clear" href="{{ f.clear.user }}" title="清除用户ID筛选" aria-label="清除用户ID筛选">×</a>{% endif %}
+        </span>
         <span class="field"><span class="field-label">版本</span>
           <details class="dd">
             <summary>{{ f.version_label }}</summary>
@@ -198,7 +205,7 @@
     {% if summary.sessions %}
     <div class="table-wrap">
     <table class="sessions">
-      <thead><tr><th class="toggle-col"></th><th class="num"></th><th>打开时间</th><th>地域</th><th>IP</th><th>软件</th><th>版本</th><th class="duration" title="从打开软件到关闭窗口">打开时长</th><th class="duration" title="窗口在前台且 2 分钟内有键盘或鼠标操作的累计时间">活跃时长</th></tr></thead>
+      <thead><tr><th class="toggle-col"></th><th class="num"></th><th>打开时间</th><th>地域</th><th>IP</th><th title="每个安装随机生成的标识码的前 8 位；同一台电脑换 IP 后不变">用户ID</th><th>软件</th><th>版本</th><th class="duration" title="从打开软件到关闭窗口">打开时长</th><th class="duration" title="窗口在前台且 2 分钟内有键盘或鼠标操作的累计时间">活跃时长</th></tr></thead>
       {% for row in summary.sessions %}
       <tbody class="session">
         <tr class="summary-row">
@@ -207,12 +214,13 @@
           <td>{{ row.opened_at_local }}</td>
           <td>{{ row.city }}</td>
           <td>{% if row.ip %}<a class="ip-link" href="{{ row.ip_query }}" title="只看这个 IP">{{ row.ip }}</a>{% else %}未知{% endif %}{% if row.ip and row.ip_inferred %}<span class="inferred" title="早期记录未按每次打开保存 IP，按同一安装和版本推断">（推断）</span>{% endif %}</td>
+          <td><a class="ip-link" href="{{ row.user_query }}" title="只看这个用户">{{ row.user_id }}</a></td>
           <td>{{ row.app_label }}</td>
           <td>{{ row.version }}</td>
           <td class="duration">{{ row.duration_label }}</td>
           <td class="duration">{{ row.active_label }}</td>
         </tr>
-        <tr class="detail"><td colspan="9">
+        <tr class="detail"><td colspan="10">
           <div class="detail-box">
             <div>
               <h3>运行环境</h3>
@@ -264,6 +272,41 @@
     {% if summary.imports.by_extension %}<div class="table-wrap"><table class="plain"><thead><tr><th>软件</th><th>扩展名</th><th>导入次数</th><th>成功</th><th>失败</th><th>成功率</th><th>平均耗时（ms）</th></tr></thead><tbody>
     {% for row in summary.imports.by_extension %}<tr><td>{{ row.app_label }}</td><td>{{ row.extension }}</td><td>{{ row.total }}</td><td>{{ row.success }}</td><td>{{ row.failure }}</td><td>{{ '%.1f'|format(row.success_rate * 100) }}%</td><td>{{ row.average_duration_ms }}</td></tr>{% endfor %}
     </tbody></table></div>{% else %}<p class="empty">暂无数据</p>{% endif %}
+  </section>
+
+  <section aria-labelledby="failure-title">
+    <div class="section-head"><h2 id="failure-title">导入失败明细 · 最近 {{ summary.import_failures|length }} 条</h2></div>
+    {% if summary.import_failures %}<div class="table-wrap"><table class="plain failures"><thead><tr><th>时间</th><th>软件 / 版本</th><th>用户ID</th><th>类型</th><th>错误</th><th>中断位置</th><th>文件结构（不含样品名和数据）</th></tr></thead><tbody>
+    {% for row in summary.import_failures %}<tr>
+      <td>{{ row.occurred_at_local }}</td><td>{{ row.app_label }} {{ row.version }}</td><td>{{ row.user_id }}</td>
+      <td>{{ row.extension|upper }} · {{ row.parser_label }}</td><td>{{ row.error_label }}</td>
+      {% if row.fingerprint %}{% set fp = row.fingerprint %}
+      <td>{% if fp.site %}<code>{{ fp.site }}</code>{% endif %}{% if fp.exc %}<div class="soft">{{ fp.exc }}</div>{% endif %}</td>
+      <td class="structure">
+        <div>{{ row.head_label }}{% if fp.size_kb is defined %} · {{ fp.size_kb }} KB{% endif %}{% if fp.magic %} · 文件头 <code>{{ fp.magic }}</code>{% endif %}</div>
+        {% if fp.markers %}<div><span class="soft">厂家 / 型号 / 版本：</span>{{ fp.markers|join('，') }}</div>{% endif %}
+        {% if fp.sheet_count is defined %}<div><span class="soft">工作表（共 {{ fp.sheet_count }} 个）：</span>{{ (fp.sheets or [])|join('，') }}</div>{% endif %}
+        {% if fp.headers %}<div><span class="soft">数据表表头：</span>{% for header in fp.headers %}<div><code>{{ header }}</code></div>{% endfor %}</div>{% endif %}
+        {% if fp.keywords %}<div><span class="soft">关键词：</span>{{ fp.keywords|join(' ') }}</div>{% endif %}
+      </td>
+      {% else %}<td class="soft">—</td><td class="soft">旧版客户端，未上报文件结构</td>{% endif %}
+    </tr>{% endfor %}
+    </tbody></table></div>
+    <p class="soft">文件结构只包含固定词表内的列名、工作表名和厂家型号字样；词表外的文字显示为 <code>?</code>，数字显示为 <code>#</code>。</p>
+    {% else %}<p class="empty">所选时间内没有导入失败</p>{% endif %}
+  </section>
+
+  <section aria-labelledby="files-title">
+    <div class="section-head"><h2 id="files-title">用户发送的失败文件 · 共 {{ summary.failed_files.total }} 个</h2></div>
+    {% if summary.failed_files.rows %}<div class="table-wrap"><table class="plain failures"><thead><tr><th>接收时间</th><th>软件 / 版本</th><th>用户ID</th><th>文件名</th><th>类型</th><th>大小</th><th>错误</th><th>下载</th></tr></thead><tbody>
+    {% for row in summary.failed_files.rows %}<tr>
+      <td>{{ row.received_at_local }}</td><td>{{ row.app_label }} {{ row.version }}</td><td>{{ row.user_id or '—' }}</td>
+      <td class="structure"><div>{{ row.file_name or '—' }}</div></td><td>{{ row.extension|upper }}</td><td>{{ row.size_label }}</td>
+      <td>{{ row.error_label }}</td><td><a href="{{ row.query }}" download>下载</a></td>
+    </tr>{% endfor %}
+    </tbody></table></div>
+    <p class="soft">这些文件由用户在导入失败弹窗中点击“发送失败文件”后上传，是原始文件，包含样品名称和测量数据；显示最近 {{ summary.failed_files.rows|length }} 个，不受上方时间范围影响。已用 {{ '%.1f'|format(summary.failed_files.used_bytes / 1048576) }} MiB / {{ '%.0f'|format(summary.failed_files.max_bytes / 1048576) }} MiB。</p>
+    {% else %}<p class="empty">还没有用户发送失败文件</p>{% endif %}
   </section>
 
   <section aria-labelledby="env-title">

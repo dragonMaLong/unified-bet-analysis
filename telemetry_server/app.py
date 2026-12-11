@@ -14,12 +14,14 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
+from uuid import UUID, uuid4
 
 from flask import Flask, Response, jsonify, render_template, request
 from werkzeug.exceptions import BadRequest, RequestEntityTooLarge, UnsupportedMediaType
 
 from bet_telemetry.schema import APP_IDS, APP_LABELS, MAX_BODY_BYTES, validate_batch
+from bet_telemetry.upload import MAX_UPLOAD_BYTES, decode_body, validate_upload_fields
 from telemetry_server.ip_location import enrich_ip_locations
 
 
@@ -28,7 +30,17 @@ IP_RETENTION_DAYS = None
 DAY = 86400
 MAX_DATABASE_BYTES = 512 * 1024 * 1024
 IP_PAGE_SIZE = 200
+USER_ID_LENGTH = 8
 SESSION_PAGE_SIZE = 50
+IMPORT_FAILURE_ROWS = 100
+# Files users chose to send after a failed import: kept on disk next to the database.
+FAILED_FILE_ROWS = 200
+FAILED_FILES_MAX_BYTES = 1024 * 1024 * 1024
+FAILED_FILES_DAILY_BYTES = 200 * 1024 * 1024
+FAILED_FILES_DAILY_PER_IP = 40
+ERROR_CODE_LABELS = {"io_error": "读取失败", "parse_error": "无法解析", "no_points": "没有等温线数据",
+                     "unexpected_error": "程序异常"}
+HEAD_LABELS = {"binary": "二进制", "text": "文本", "empty": "空文件", "unreadable": "无法读取"}
 WINDOW_LABELS = {30: "近30天", 90: "近90天", 180: "近半年（180天）", 365: "近1年（365天）"}
 ALL_WINDOW_LABEL = "全部"
 PARSER_LABELS = {"micromeritics": "麦克 Micromeritics", "bel": "MicrotracBEL", "quantachrome": "康塔 Quantachrome",
@@ -83,6 +95,22 @@ CREATE TABLE IF NOT EXISTS session_ips (
     ip_address TEXT NOT NULL,
     first_seen_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL
+);
+-- Files a user sent with the "send this file" button after a failed import.
+-- The content is stored as <upload_id>.bin in the failed-files directory.
+CREATE TABLE IF NOT EXISTS failed_files (
+    upload_id TEXT PRIMARY KEY,
+    received_at INTEGER NOT NULL,
+    app TEXT NOT NULL,
+    app_version TEXT NOT NULL,
+    install_id TEXT,
+    session_id TEXT,
+    extension TEXT NOT NULL,
+    error_code TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    ip_address TEXT
 );
 """
 
@@ -254,6 +282,96 @@ def _save_batch(path, batch, ip_address, now):
                     (batch["session_id"], batch["install_id"], ip_address, now, now))
 
 
+class _UploadRefused(Exception):
+    """An upload turned away by a storage limit; ``args`` is (error, HTTP status)."""
+
+
+def _store_failed_file(path, directory, fields, content, ip_address, now):
+    """Keep one user-sent file. Returns True when stored, False when already held."""
+    digest = hashlib.sha256(content).hexdigest()
+    upload_id = str(uuid4())
+    directory = Path(directory)
+    target = directory / f"{upload_id}.bin"
+    with _database(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            if connection.execute("SELECT 1 FROM failed_files WHERE sha256 = ?", (digest,)).fetchone():
+                connection.execute("ROLLBACK")
+                return False
+            day_count, day_bytes = connection.execute(
+                """SELECT SUM(CASE WHEN ip_address IS ? THEN 1 ELSE 0 END), SUM(size)
+                   FROM failed_files WHERE received_at > ?""", (ip_address, now - DAY)).fetchone()
+            if (day_count or 0) >= FAILED_FILES_DAILY_PER_IP or (day_bytes or 0) + len(content) > FAILED_FILES_DAILY_BYTES:
+                raise _UploadRefused("rate_limited", 429)
+            total = connection.execute("SELECT SUM(size) FROM failed_files").fetchone()[0] or 0
+            if total + len(content) > FAILED_FILES_MAX_BYTES:
+                raise _UploadRefused("storage_full", 507)
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            temporary = directory / f".{upload_id}.tmp"
+            try:
+                with open(temporary, "wb") as stream:
+                    stream.write(content)
+                if os.name != "nt":
+                    temporary.chmod(0o600)
+                os.replace(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+            connection.execute("INSERT INTO failed_files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (
+                upload_id, now, fields["app_id"], fields["app_version"], fields["install_id"], fields["session_id"],
+                fields["extension"], fields["error_code"], fields["name"], len(content), digest, ip_address))
+            connection.execute("COMMIT")
+            return True
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            target.unlink(missing_ok=True)
+            raise
+
+
+def _size_label(size):
+    return f"{size / 1048576:.1f} MB" if size >= 1048576 else f"{max(1, round(size / 1024))} KB"
+
+
+def _failed_files(connection):
+    """Newest user-sent files (independent of the statistics window) and the space they use."""
+    rows = []
+    for row in connection.execute("""SELECT upload_id, received_at, app, app_version, install_id, extension,
+            error_code, file_name, size FROM failed_files ORDER BY received_at DESC, upload_id LIMIT ?""",
+                                  (FAILED_FILE_ROWS,)):
+        rows.append({
+            "upload_id": row["upload_id"], "received_at": _utc_text(row["received_at"]),
+            "received_at_local": _local_text(row["received_at"]),
+            "app": row["app"], "app_label": APP_LABELS.get(row["app"], row["app"]), "version": row["app_version"],
+            "user_id": row["install_id"][:USER_ID_LENGTH] if row["install_id"] else "",
+            "extension": row["extension"], "error_code": row["error_code"],
+            "error_label": ERROR_CODE_LABELS.get(row["error_code"], row["error_code"]),
+            "file_name": row["file_name"], "size": row["size"], "size_label": _size_label(row["size"]),
+            "query": "?" + urlencode({"download": row["upload_id"]}),
+        })
+    total, used = connection.execute("SELECT COUNT(*), SUM(size) FROM failed_files").fetchone()
+    return {"rows": rows, "total": total, "used_bytes": used or 0, "max_bytes": FAILED_FILES_MAX_BYTES}
+
+
+def _failed_file_download(path, directory, upload_id):
+    """(download name, content) for one stored file, or None."""
+    try:
+        if str(UUID(upload_id)) != upload_id:
+            return None
+    except (ValueError, AttributeError, TypeError):
+        return None
+    with _database(path) as connection:
+        row = connection.execute("SELECT file_name, extension FROM failed_files WHERE upload_id = ?",
+                                 (upload_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        content = (Path(directory) / f"{upload_id}.bin").read_bytes()
+    except OSError:
+        return None
+    fallback = f"failed-{upload_id[:8]}" + ("" if row["extension"] == "other" else f".{row['extension']}")
+    return row["file_name"] or fallback, fallback, content
+
+
 def _city_label(location):
     """City-level label ("上海", "苏州"); country for foreign addresses; special labels unchanged."""
     parts = [part for part in str(location or "").split(" · ") if part]
@@ -357,7 +475,7 @@ def _region_parts(location):
 def _query_string(current, **changes):
     """Query string for a link that keeps the current filters except ``changes``."""
     params = {**current, **changes}
-    pairs = [(key, params[key]) for key in ("days", "start", "end", "app", "region", "ip", "version", "page")
+    pairs = [(key, params[key]) for key in ("days", "start", "end", "app", "region", "ip", "user", "version", "page")
              if params.get(key) not in (None, "")]
     return "?" + urlencode(pairs) if pairs else "?"
 
@@ -383,6 +501,8 @@ def _session_rows(connection, window_start, window_end):
                 LIMIT 1""", (session["install_id"], session["version"], session["opened_at"], session["opened_at"])).fetchone()
             ip = row[0] if row else None
         session["ip"] = ip
+        # Shown instead of the 36-character random installation ID; enough to tell installations apart.
+        session["user_id"] = session["install_id"][:USER_ID_LENGTH]
         session["app_label"] = APP_LABELS.get(session["app"], session["app"])
     return sessions
 
@@ -451,7 +571,36 @@ def _session_details(connection, session, now):
     }
 
 
-def _matches(session, region, ip, version, app=""):
+def _import_failures(connection, window_start, window_end):
+    """Newest failed imports with the structure fingerprint newer clients attach."""
+    failures = []
+    for row in connection.execute("""SELECT app, app_version, install_id, occurred_at, extension, error_code, data_json
+            FROM events WHERE name='import_file' AND status='failure' AND occurred_at BETWEEN ? AND ?
+            ORDER BY occurred_at DESC, event_id LIMIT ?""", (window_start, window_end, IMPORT_FAILURE_ROWS)):
+        try:
+            data = json.loads(row["data_json"])
+        except ValueError:
+            data = {}
+        fingerprint = data.get("fingerprint") if isinstance(data, dict) else None
+        if not isinstance(fingerprint, dict):
+            fingerprint = None
+        failures.append({
+            "app": row["app"], "app_label": APP_LABELS.get(row["app"], row["app"]), "version": row["app_version"],
+            "user_id": row["install_id"][:USER_ID_LENGTH],
+            "occurred_at": _utc_text(row["occurred_at"]), "occurred_at_local": _local_text(row["occurred_at"]),
+            "extension": row["extension"], "parser": data.get("parser") if isinstance(data, dict) else None,
+            "parser_label": PARSER_LABELS.get(data.get("parser"), "未知") if isinstance(data, dict) else "未知",
+            "error_code": row["error_code"],
+            "error_label": ERROR_CODE_LABELS.get(row["error_code"], row["error_code"] or "未知"),
+            "head_label": HEAD_LABELS.get(fingerprint.get("head"), "") if fingerprint else "",
+            "fingerprint": fingerprint,
+        })
+    return failures
+
+
+def _matches(session, region, ip, version, app="", user=""):
+    if user and not session["install_id"].startswith(user):
+        return False
     if app and session["app"] != app:
         return False
     if version and session["version"] != version:
@@ -466,7 +615,7 @@ def _matches(session, region, ip, version, app=""):
 
 
 def _sessions(connection, window_start, window_end, now, page, ip_database_dir, *, region="", ip="", version="",
-              app="", current=None):
+              app="", user="", current=None):
     """One row per program run, newest first; filters apply to this table only."""
     current = dict(current or {})
     every = _session_rows(connection, window_start, window_end)
@@ -506,7 +655,7 @@ def _sessions(connection, window_start, window_end, now, page, ip_database_dir, 
                         "selected": value == version and owner == (app or owner),
                         "query": _query_string(current, app=owner, version=value, page=None)}
                        for (owner, value), count in ordered]
-    rows = [session for session in every if _matches(session, region, ip, version, app)]
+    rows = [session for session in every if _matches(session, region, ip, version, app, user)]
     total = len(rows)
     pages = max(1, (total + SESSION_PAGE_SIZE - 1) // SESSION_PAGE_SIZE)
     page = min(page, pages)
@@ -514,6 +663,7 @@ def _sessions(connection, window_start, window_end, now, page, ip_database_dir, 
     for number, session in enumerate(shown, start=(page - 1) * SESSION_PAGE_SIZE + 1):
         session["number"] = number
         session["ip_query"] = _query_string(current, ip=session["ip"], page=None) if session["ip"] else None
+        session["user_query"] = _query_string(current, user=session["user_id"], page=None)
         _session_details(connection, session, now)
     region_label = "全部地域"
     if region:
@@ -522,12 +672,12 @@ def _sessions(connection, window_start, window_end, now, page, ip_database_dir, 
     filters = {
         "app": app, "app_label": APP_LABELS.get(app, "全部软件"), "app_options": app_options,
         "version_label": (version if not app else f"{APP_LABELS[app]} {version}") if version else "全部版本",
-        "region": region, "region_label": region_label, "ip": ip, "version": version,
+        "region": region, "region_label": region_label, "ip": ip, "user": user, "version": version,
         "region_options": region_options, "version_options": version_options,
-        "clear": {**{name: _query_string(current, **{name: None}, page=None) for name in ("region", "ip", "version")},
+        "clear": {**{name: _query_string(current, **{name: None}, page=None) for name in ("region", "ip", "user", "version")},
                   "app": _query_string(current, app=None, version=None, page=None)},
         "clear_all": _query_string({key: current.get(key) for key in ("days", "start", "end")}),
-        "active": bool(app or region or ip or version),
+        "active": bool(app or region or ip or user or version),
     }
     return shown, {"page": page, "per_page": SESSION_PAGE_SIZE, "total": total, "total_pages": pages,
                    "has_previous": page > 1, "has_next": page < pages,
@@ -541,7 +691,7 @@ def _day_start(day):
 
 
 def _summary(path, now, ip_database_dir=None, *, window_days=30, ip_scope="window", ip_page=1, page=1,
-             start_date=None, end_date=None, region="", ip="", version="", app=""):
+             start_date=None, end_date=None, region="", ip="", version="", app="", user=""):
     """``window_days`` is one of WINDOW_LABELS, or None for all recorded data.
 
     ``start_date``/``end_date`` (Beijing dates, inclusive) replace the rolling window.
@@ -579,7 +729,7 @@ def _summary(path, now, ip_database_dir=None, *, window_days=30, ip_scope="windo
         window_end = now
     current = {"days": None if custom else ("all" if window_days is None else str(window_days)),
                "start": start_date.isoformat() if custom else None, "end": end_date.isoformat() if custom else None,
-               "app": app or None, "region": region or None, "ip": ip or None, "version": version or None}
+               "app": app or None, "region": region or None, "ip": ip or None, "user": user or None, "version": version or None}
     with _database(path) as connection:
         connection.execute("BEGIN")  # One consistent read snapshot across tables.
 
@@ -630,7 +780,7 @@ def _summary(path, now, ip_database_dir=None, *, window_days=30, ip_scope="windo
             hourly.append({"hour": hour, "count": sum(by_app.values()), "by_app": by_app})
         sessions, session_pagination, filters = _sessions(
             connection, cutoff, window_end, now, page, ip_database_dir,
-            region=region, ip=ip, version=version, app=app, current=current)
+            region=region, ip=ip, version=version, app=app, user=user, current=current)
         imports = rows("""SELECT app, extension, COUNT(*) AS total,
             SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS success,
             SUM(CASE WHEN status='failure' THEN 1 ELSE 0 END) AS failure,
@@ -651,6 +801,8 @@ def _summary(path, now, ip_database_dir=None, *, window_days=30, ip_scope="windo
             ROUND(AVG(duration_ms), 1) AS average_duration_ms
             FROM events WHERE name='export' AND occurred_at BETWEEN ? AND ?
             GROUP BY app, export_format ORDER BY total DESC, app, export_format""", (cutoff, window_end))
+        import_failures = _import_failures(connection, cutoff, window_end)
+        failed_files = _failed_files(connection)
         errors = rows("""SELECT app, name AS event, error_code, COUNT(*) AS count FROM events
             WHERE status='failure' AND occurred_at BETWEEN ? AND ?
             GROUP BY app, name, error_code ORDER BY count DESC, app, name, error_code LIMIT 20""", (cutoff, window_end))
@@ -730,6 +882,8 @@ def _summary(path, now, ip_database_dir=None, *, window_days=30, ip_scope="windo
         "active_installs": active, "version_share": versions, "daily_startups": startups,
         "imports": {"total": import_total, "success": import_success, "failure": import_total - import_success,
                     "success_rate": import_success / import_total if import_total else None, "by_extension": imports},
+        "import_failures": import_failures,
+        "failed_files": failed_files,
         "feature_views": features,
         "exports": {"total": sum(item["total"] for item in exports), "success": sum(item["success"] for item in exports),
                     "failure": sum(item["failure"] for item in exports), "by_format": exports},
@@ -741,6 +895,7 @@ def create_app(config=None):
     app = Flask(__name__)
     app.config.from_mapping(
         DATABASE=os.environ.get("BET_TELEMETRY_DB", str(Path(app.instance_path) / "telemetry.sqlite3")),
+        FAILED_FILES_DIR=os.environ.get("BET_TELEMETRY_FAILED_FILES_DIR", ""),
         IP_DATABASE_DIR=os.environ.get("BET_TELEMETRY_IP_DATABASE_DIR", str(Path(app.instance_path) / "ip-location")),
         ADMIN_USERNAME=os.environ.get("BET_TELEMETRY_ADMIN_USER", ""),
         ADMIN_PASSWORD=os.environ.get("BET_TELEMETRY_ADMIN_PASSWORD", ""),
@@ -752,9 +907,15 @@ def create_app(config=None):
     )
     if config:
         app.config.update(config)
-    app.config["MAX_CONTENT_LENGTH"] = min(int(app.config["MAX_CONTENT_LENGTH"]), MAX_BODY_BYTES)
+    # Statistics requests keep their 64 KiB limit; only the file upload route may be larger.
+    events_limit = min(int(app.config["MAX_CONTENT_LENGTH"]), MAX_BODY_BYTES)
+    upload_limit = MAX_UPLOAD_BYTES + 1024
+    app.config["MAX_CONTENT_LENGTH"] = max(events_limit, upload_limit)
     app.config["DATABASE"] = initialize_database(app.config["DATABASE"])
+    if not app.config.get("FAILED_FILES_DIR"):
+        app.config["FAILED_FILES_DIR"] = str(Path(app.config["DATABASE"]).parent / "failed-files")
     events_guard = _RateGuard(app.config["RATE_LIMIT_PER_MINUTE"], app.config["RATE_LIMIT_GLOBAL_PER_MINUTE"])
+    upload_guard = _RateGuard(20, 120)
     admin_guard = _RateGuard(20, 200)
 
     def now():
@@ -764,7 +925,7 @@ def create_app(config=None):
         return jsonify(error="rate_limited"), 429, {"Retry-After": "60"}
 
     def summary_options():
-        names = ("days", "ip_scope", "ip_page", "page", "start", "end", "app", "region", "ip", "version")
+        names = ("days", "ip_scope", "ip_page", "page", "start", "end", "app", "region", "ip", "user", "version")
         for name in names:
             if len(request.args.getlist(name)) > 1:
                 raise ValueError("Duplicate statistics option")
@@ -793,6 +954,9 @@ def create_app(config=None):
         region = request.args.get("region", "").strip()
         ip = request.args.get("ip", "").strip()
         version = request.args.get("version", "").strip()
+        user = request.args.get("user", "").strip().lower()
+        if user and not re.fullmatch(r"[0-9a-f-]{1,36}", user):
+            raise ValueError("Invalid user filter")
         software = request.args.get("app", "").strip()
         if software and software not in APP_IDS:
             raise ValueError("Invalid software filter")
@@ -804,7 +968,7 @@ def create_app(config=None):
             raise ValueError("Invalid version filter")
         return {"window_days": None if raw_days == "all" else int(raw_days), "ip_scope": scope, **pages,
                 "start_date": dates.get("start"), "end_date": dates.get("end"),
-                "region": region, "ip": ip, "version": version, "app": software}
+                "region": region, "ip": ip, "version": version, "app": software, "user": user}
 
     def admin_authorization():
         username, password = app.config["ADMIN_USERNAME"], app.config["ADMIN_PASSWORD"]
@@ -838,6 +1002,12 @@ def create_app(config=None):
         response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
         return response
 
+    @app.before_request
+    def body_limit():
+        limit = upload_limit if request.endpoint == "receive_failed_file" else events_limit
+        if (request.content_length or 0) > limit:
+            raise RequestEntityTooLarge()
+
     @app.errorhandler(RequestEntityTooLarge)
     def too_large(_error):
         return jsonify(error="body_too_large"), 413
@@ -860,7 +1030,10 @@ def create_app(config=None):
         try:
             if not request.is_json:
                 raise UnsupportedMediaType()
-            decoded = json.loads(request.get_data(cache=False), object_pairs_hook=_json_object,
+            body = request.stream.read(events_limit + 1)
+            if len(body) > events_limit:
+                raise RequestEntityTooLarge()
+            decoded = json.loads(body, object_pairs_hook=_json_object,
                                  parse_constant=_invalid_json_constant)
             batch = validate_batch(decoded)
         except UnsupportedMediaType:
@@ -876,11 +1049,53 @@ def create_app(config=None):
         _save_batch(app.config["DATABASE"], batch, address, timestamp)
         return jsonify(accepted=[event["event_id"] for event in batch["events"]])
 
+    @app.post("/api/v1/failed-files")
+    def receive_failed_file():
+        """One file a user chose to send after it failed to import (raw body, fields in the query)."""
+        timestamp = now()
+        address = _client_ip(app.config["TRUST_PROXY"])
+        # Take the whole (bounded) body before any reply: answering while the proxy is
+        # still sending it makes the proxy report a gateway error instead of our reply.
+        body = request.stream.read(upload_limit + 1)
+        if not upload_guard.allow(address or "unknown", timestamp):
+            return rate_error()
+        if request.mimetype != "application/octet-stream":
+            return jsonify(error="octet_stream_required"), 415
+        try:
+            if any(len(values) != 1 for values in request.args.to_dict(flat=False).values()):
+                raise ValueError("Duplicate field")
+            fields = validate_upload_fields(request.args.to_dict())
+            if len(body) > upload_limit:
+                raise OverflowError("Body too large")
+            content = decode_body(body, fields["encoding"])
+        except OverflowError:
+            return jsonify(error="body_too_large"), 413
+        except (BadRequest, ValueError, TypeError):
+            return jsonify(error="invalid_upload"), 400
+        try:
+            stored = _store_failed_file(app.config["DATABASE"], app.config["FAILED_FILES_DIR"], fields, content,
+                                        address, timestamp)
+        except _UploadRefused as refused:
+            error, status = refused.args
+            return jsonify(error=error), status
+        except OSError:
+            return jsonify(error="storage_unavailable"), 503
+        return jsonify(stored=True, duplicate=not stored)
+
     @app.get("/admin")
     def admin_page():
         denied = admin_authorization()
         if denied is not None:
             return denied
+        if "download" in request.args:
+            found = _failed_file_download(app.config["DATABASE"], app.config["FAILED_FILES_DIR"],
+                                          request.args.get("download", ""))
+            if found is None:
+                return jsonify(error="not_found"), 404
+            name, fallback, content = found
+            # Always a download, never rendered: the content is whatever a client sent.
+            return Response(content, mimetype="application/octet-stream", headers={
+                "Content-Disposition": f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"})
         try:
             options = summary_options()
         except ValueError:

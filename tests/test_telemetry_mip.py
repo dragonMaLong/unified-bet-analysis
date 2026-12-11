@@ -105,7 +105,7 @@ class SharedDashboardTests(_ServerFixture):
     def test_page_shows_software_column_between_ip_and_version(self):
         page = self.client.get("/admin", headers=self.auth).data.decode("utf-8")
         self.assertIn("<title>DragonScience 软件使用统计</title>", page)
-        self.assertIn("<th>IP</th><th>软件</th><th>版本</th>", page)
+        self.assertRegex(page, r"<th>IP</th><th[^>]*>用户ID</th><th>软件</th><th>版本</th>")
         self.assertIn('<span class="field-label">软件</span>', page)
         self.assertIn('stroke="#e0a100"', page)
         self.assertNotIn("<script", page)

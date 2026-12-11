@@ -197,7 +197,7 @@ class OfficialExcelParser:
             operator=_as_clean_string(_first_label(labels, "operator", "测试人员")),
             submitter=_as_clean_string(_first_label(labels, "submitter", "送样人员", "送样单位")),
             bar_code=_as_clean_string(_first_label(labels, "bar code")),
-            sample_mass_g=_number(_first_label(labels, "sample mass", "sample weight/g", "样品质量", "脱气后样品质量")),
+            sample_mass_g=_sample_mass_g(labels),
             sample_density_g_cm3=_number(_first_label(labels, "sample density", "样品密度")),
         )
 
@@ -223,7 +223,14 @@ class OfficialExcelParser:
         raw_adsorptive = _as_clean_string(_first_label(labels, "analysis adsorptive", "adsorptive", "吸附质"))
         adsorptive = _adsorptive_short(raw_adsorptive)
         bath_temperature = _temperature_k(
-            _first_label(labels, "analysis bath temp.", "analysis bath temp", "adsorption temperature", "temperature")
+            _first_label(
+                labels,
+                "analysis bath temp.",
+                "analysis bath temp",
+                "adsorption temperature",
+                "temperature",
+                "恒温浴温度/k",
+            )
         )
         if bath_temperature is None:
             bath_temperature = _adsorptive_temperature_k(raw_adsorptive)
@@ -268,6 +275,10 @@ class OfficialExcelParser:
         cross_section = _number(_first_label(labels, "molecular cross-sectional area"))
         density_factor = _number(_first_label(labels, "density conversion factor"))
         psat_kpa = _number(_first_label(labels, "saturation vapor pressure"))
+        if psat_kpa is None:
+            psat_bar = _number(_first_label(labels, "饱和蒸汽压/bar"))
+            if psat_bar is not None:
+                psat_kpa = psat_bar * 100.0
         if not run_conditions.adsorptive_short and cross_section is None and density_factor is None and psat_kpa is None:
             return None
         psat_table = []
@@ -454,14 +465,28 @@ class OfficialExcelParser:
             if table_position is None:
                 continue
             header_row, columns = table_position
+            # Older BSD-PS (FWR) reports list P in bar and have no Serial/P0 columns.
+            legacy_layout = "pressure_bar" in columns
+            legacy_p0_pa = None
+            if legacy_layout:
+                legacy_p0_bar = _bsd_legacy_saturation_pressure_bar(sheet)
+                legacy_p0_pa = legacy_p0_bar * 1.0e5 if legacy_p0_bar else None
             raw_rows: list[dict[str, Any]] = []
             invalid_streak = 0
             for row_index in range(header_row + 1, sheet.nrows):
-                serial = _number(sheet.cell(row_index, columns["serial"]))
-                pressure_pa = _number(sheet.cell(row_index, columns["pressure_pa"]))
-                p0_pa = _number(sheet.cell(row_index, columns["p0_pa"]))
                 relative = _number(sheet.cell(row_index, columns["relative_pressure"]))
                 quantity = _number(sheet.cell(row_index, columns["quantity"]))
+                if legacy_layout:
+                    serial = float(len(raw_rows) + 1)
+                    pressure_bar = _number(sheet.cell(row_index, columns["pressure_bar"]))
+                    pressure_pa = pressure_bar * 1.0e5 if pressure_bar is not None else None
+                    p0_pa = legacy_p0_pa
+                    if p0_pa is None and pressure_pa is not None and relative:
+                        p0_pa = pressure_pa / relative
+                else:
+                    serial = _number(sheet.cell(row_index, columns["serial"]))
+                    pressure_pa = _number(sheet.cell(row_index, columns["pressure_pa"]))
+                    p0_pa = _number(sheet.cell(row_index, columns["p0_pa"]))
                 if serial is None or pressure_pa is None or p0_pa is None or relative is None or quantity is None:
                     if raw_rows:
                         invalid_streak += 1
@@ -516,16 +541,22 @@ class OfficialExcelParser:
                     columns["serial"] = column_index
                 elif "p/(pa)" in compact or compact == "p(pa)":
                     columns["pressure_pa"] = column_index
+                elif compact in {"p/bar", "p/(bar)", "p(bar)"}:
+                    columns["pressure_bar"] = column_index
                 elif "p0/(pa)" in compact or compact == "p0(pa)":
                     columns["p0_pa"] = column_index
                 elif compact in {"p/p0", "p/po"}:
                     columns["relative_pressure"] = column_index
-                elif "v/(cm3/g.stp)" in compact or "∑v/(cm3/g.stp)" in compact:
+                elif "v/(cm3/g.stp)" in compact or "∑v/(cm3/g.stp)" in compact or "v(stp)/(ml/g)" in compact:
                     columns["quantity"] = column_index
                 elif compact in {"t/(h:m)", "t(s)"}:
                     columns["elapsed"] = column_index
             required = {"serial", "pressure_pa", "p0_pa", "relative_pressure", "quantity"}
             if required.issubset(columns):
+                columns.pop("pressure_bar", None)
+                return row_index, columns
+            legacy_required = {"pressure_bar", "relative_pressure", "quantity"}
+            if legacy_required.issubset(columns) and "pressure_pa" not in columns:
                 return row_index, columns
         return None
 
@@ -720,7 +751,7 @@ class OfficialExcelParser:
 
     @staticmethod
     def _parse_started_time(labels: dict[str, Any]) -> tuple[int, str]:
-        started = _first_label(labels, "started", "开始时间")
+        started = _first_label(labels, "started", "开始时间", "测试开始时间")
         if started:
             return _timestamp_pair(started)
         analysis_date = _first_label(labels, "analysis date")
@@ -730,7 +761,7 @@ class OfficialExcelParser:
 
     @staticmethod
     def _parse_completed_time(labels: dict[str, Any]) -> tuple[int, str]:
-        return _timestamp_pair(_first_label(labels, "completed", "结束时间"))
+        return _timestamp_pair(_first_label(labels, "completed", "结束时间", "测试结束时间"))
 
     @staticmethod
     def _parse_report_time(labels: dict[str, Any]) -> tuple[int, str]:
@@ -790,10 +821,15 @@ class OfficialExcelParser:
                         "截距b": "bsd_bet_intercept",
                         "相关系数r": "bsd_bet_r",
                         "BET常数C": "bsd_bet_c_constant",
+                        "BET常数c": "bsd_bet_c_constant",
                         "单层吸附量Vm": "bsd_bet_monolayer_capacity_cm3_g_stp",
                         "BET比表面积": "excel_bet_surface_area_m2_g",
                     },
                 )
+                if "excel_bet_surface_area_m2_g" not in method_options:
+                    legacy_bet_area = _bsd_legacy_bet_surface_area(sheet)
+                    if legacy_bet_area is not None:
+                        method_options["excel_bet_surface_area_m2_g"] = legacy_bet_area
             elif "Langmuir" in title:
                 _update_from_label_pairs(
                     sheet,
@@ -803,6 +839,7 @@ class OfficialExcelParser:
                         "截距b": "bsd_langmuir_intercept",
                         "相关系数r": "bsd_langmuir_r",
                         "常数C": "bsd_langmuir_c_constant",
+                        "常数c": "bsd_langmuir_c_constant",
                         "单层吸附量Vm": "bsd_langmuir_monolayer_capacity_cm3_g_stp",
                         "Langmuir比表面积": "excel_langmuir_surface_area_m2_g",
                     },
@@ -823,6 +860,9 @@ class OfficialExcelParser:
                         "T-Plot微孔容积": "excel_t_plot_micropore_volume_cm3_g",
                         "T-Plot微孔比表面积": "excel_t_plot_micropore_area_m2_g",
                         "T-Plot外比表面积": "excel_t_plot_external_surface_area_m2_g",
+                        "微孔容积/": "excel_t_plot_micropore_volume_cm3_g",
+                        "微孔比表面积/": "excel_t_plot_micropore_area_m2_g",
+                        "外比表面积/": "excel_t_plot_external_surface_area_m2_g",
                     },
                 )
                 t_range = _bsd_range_from_label(sheet, "P/P0取点范围")
@@ -840,6 +880,9 @@ class OfficialExcelParser:
                         "BJH累积孔容积": f"{prefix}_pore_volume_cm3_g",
                         "BJH平均孔直径": f"{prefix}_average_diameter_nm",
                         "累计孔面积S": f"{prefix}_pore_area_m2_g",
+                        "累积孔容积V": f"{prefix}_pore_volume_cm3_g",
+                        "平均孔直径/": f"{prefix}_average_diameter_nm",
+                        "累积孔面积S": f"{prefix}_pore_area_m2_g",
                         "最可几孔直径": f"{prefix}_mode_diameter_nm",
                         "D10孔直径": f"{prefix}_d10_nm",
                         "D50孔直径": f"{prefix}_d50_nm",
@@ -1272,8 +1315,16 @@ def _detect_instrument(workbook: ExcelWorkbook) -> dict[str, Any]:
         return next((text for text in texts if regex.search(text)), "")
 
     if "bsd-660" in lower or "贝士德" in joined or "bsd instrument" in lower:
-        model = first_contains(r"BSD-660[^\s]*") or "BSD-660"
+        model = first_contains(r"BSD-660[^\s]*")
+        if not model:
+            model_match = next(
+                (match for match in (re.search(r"BSD-[0-9A-Za-z]+", text) for text in texts) if match),
+                None,
+            )
+            model = model_match.group(0) if model_match else "BSD-660"
         version = first_contains(r"V\.\d+(?:\.\d+)+(?:\s+Date\s+\d{2}\.\d{2}\.\d{2})?")
+        if not version:
+            version = _bsd_legacy_software_version(workbook)
         return {
             "instrument_manufacturer": "BSD",
             "instrument_model": model,
@@ -1650,6 +1701,53 @@ def _target_pressure_table_from_isotherm(isotherm: list[IsothermPoint]) -> list[
         )
         previous_by_phase[point.phase] = pressure
     return rows
+
+
+def _sample_mass_g(labels: dict[str, Any]) -> float | None:
+    mass_g = _number(_first_label(labels, "sample mass", "sample weight/g", "样品质量", "脱气后样品质量"))
+    if mass_g is not None:
+        return mass_g
+    mass_mg = _number(_first_label(labels, "样品质量/mg"))
+    return mass_mg / 1000.0 if mass_mg is not None else None
+
+
+def _bsd_legacy_saturation_pressure_bar(sheet: SheetGrid) -> float | None:
+    for row in sheet.values:
+        for column_index, value in enumerate(row):
+            if _label_key(value) != "饱和蒸汽压/bar":
+                continue
+            pressure = _number(_scan_label_value(row, column_index))
+            if pressure is not None and pressure > 0.0:
+                return pressure
+    return None
+
+
+def _bsd_legacy_bet_surface_area(sheet: SheetGrid) -> float | None:
+    for row_index, row in enumerate(sheet.values):
+        for column_index, value in enumerate(row):
+            text = _as_clean_string(value)
+            if not re.search(r"BET多点法\s*[(（]\s*P/P0.*[)）]\s*比表面积", text):
+                continue
+            area = _next_numeric_value(sheet, row_index, column_index)
+            if area is not None:
+                return area
+    return None
+
+
+def _bsd_legacy_software_version(workbook: ExcelWorkbook) -> str:
+    report_format = ""
+    software = ""
+    for sheet in workbook.sheets:
+        for row in sheet.values:
+            for column_index, value in enumerate(row):
+                text = _as_clean_string(value)
+                if not report_format and re.fullmatch(r"FWR-\d+(?:\.\d+)+", text):
+                    report_format = text
+                if not software and _label_key(value) == "软件版本":
+                    software = _as_clean_string(_scan_label_value(row, column_index))
+        if report_format and software:
+            break
+    return " ".join(part for part in (report_format, software) if part)
 
 
 def _is_bsd_workbook(workbook: ExcelWorkbook) -> bool:
@@ -2548,6 +2646,7 @@ def _adsorptive_short(value: str) -> str:
     if not text:
         return ""
     first = re.split(r"[,，;；\s]+", text, maxsplit=1)[0].strip()
+    first = re.sub(r"[(（][^()（）]*[)）]$", "", first).strip() or first
     return first or text
 
 

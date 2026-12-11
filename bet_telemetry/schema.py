@@ -6,6 +6,8 @@ import re
 from datetime import datetime, timezone
 from uuid import UUID
 
+from .fingerprint import validate_fingerprint
+
 SCHEMA_VERSION = 1
 MAX_BATCH_EVENTS = 30
 MAX_BODY_BYTES = 65536
@@ -109,7 +111,13 @@ def validate_event(event: dict, app_id: str = "bet") -> dict:
     else:
         common = ("status", "duration_ms", "error_code")
         if name == "import_file":
-            _keys(data, (*common, "extension", "parser"), ("instrument",))
+            # fingerprint (optional, failures only): structure of the file that could
+            # not be imported, restricted to a fixed vocabulary (see fingerprint.py).
+            _keys(data, (*common, "extension", "parser"), ("instrument", "fingerprint"))
+            if "fingerprint" in data:
+                if data["status"] != "failure":
+                    raise ValueError("Fingerprint without failure")
+                data = {**data, "fingerprint": validate_fingerprint(data["fingerprint"])}
             _choice(data["extension"], rules["extensions"])
             _choice(data["parser"], rules["parsers"])
             if "instrument" in data:
