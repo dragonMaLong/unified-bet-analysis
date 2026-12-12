@@ -2417,6 +2417,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._checking_for_updates = False
         self._update_job: BackgroundNetworkJob | None = None
         self._update_download_job: BackgroundNetworkJob | None = None
+        self._update_download_cancel: threading.Event | None = None
         self._update_progress_dialog: QtWidgets.QProgressDialog | None = None
         self._available_update_info: UpdateInfo | None = None
         self._hovered_sample_row = -1
@@ -3259,16 +3260,18 @@ class MainWindow(QtWidgets.QMainWindow):
             update_button.setEnabled(False)
         self._set_update_available_indicator(info, enabled=False)
 
+        cancel_event = threading.Event()
         job = BackgroundNetworkJob(
-            lambda progress: str(download_update(info, progress_callback=progress)),
+            lambda progress: str(download_update(info, progress_callback=progress, cancel_event=cancel_event)),
             "bet-update-download",
-            info,
+            (info, cancel_event),
         )
         job.progress.connect(self._on_update_download_progress)
         job.finished.connect(self._on_update_download_job_finished)
         job.failed.connect(self._on_update_download_job_failed)
         job._ended.connect(self._clear_update_download_worker)
         self._update_download_job = job
+        self._update_download_cancel = cancel_event
         job.start()
 
     def _show_update_progress(self, info: UpdateInfo) -> None:
@@ -3280,6 +3283,10 @@ class MainWindow(QtWidgets.QMainWindow):
         dialog.setMinimumDuration(0)
         dialog.setValue(0)
         dialog.setCancelButton(None)
+        # Closing the window (title-bar × or Esc) cancels the update.  Without this the
+        # window only hid itself and the next progress report brought it straight back.
+        dialog.canceled.connect(self._cancel_update_download)
+        dialog.rejected.connect(self._cancel_update_download)
         dialog.setStyleSheet(
             """
             QProgressBar {
@@ -3297,6 +3304,54 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_progress_dialog = dialog
         dialog.show()
 
+    def _close_update_progress_dialog(self) -> None:
+        """Close the progress window from code, which is not the user cancelling."""
+        dialog = self._update_progress_dialog
+        self._update_progress_dialog = None
+        if dialog is None:
+            return
+        dialog.blockSignals(True)
+        dialog.close()
+        dialog.deleteLater()
+
+    def _restore_update_controls(self) -> None:
+        update_button = getattr(self, "update_button", None)
+        if update_button is not None:
+            update_button.setEnabled(True)
+        if self._available_update_info is not None:
+            self._set_update_available_indicator(self._available_update_info, enabled=True)
+
+    def _cancel_update_download(self) -> None:
+        """The user closed the progress window: stop the update and give the window back.
+
+        The same update stays on offer behind the cloud icon.  Nothing is reported as an
+        error, because nothing went wrong.
+        """
+        cancel_event = self._update_download_cancel
+        if cancel_event is None or cancel_event.is_set():
+            return
+        cancel_event.set()
+        self._update_download_cancel = None
+        job = self._update_download_job
+        if job is not None:
+            # The worker stops at its next read, or when a stalled connection times out.
+            # Let go of it now so that a new download can be started straight away; it
+            # removes its own partial file when it ends.
+            for signal, slot in (
+                (job.progress, self._on_update_download_progress),
+                (job.finished, self._on_update_download_job_finished),
+                (job.failed, self._on_update_download_job_failed),
+                (job._ended, self._clear_update_download_worker),
+            ):
+                try:
+                    signal.disconnect(slot)
+                except (TypeError, RuntimeError):
+                    pass
+            self._update_download_job = None
+        self._close_update_progress_dialog()
+        self._restore_update_controls()
+        self.statusBar().showMessage(tr("已取消下载更新。"), 5000)
+
     def _on_update_download_progress(self, downloaded: int, total: int) -> None:
         dialog = self._update_progress_dialog
         if dialog is None:
@@ -3305,6 +3360,8 @@ class MainWindow(QtWidgets.QMainWindow):
             dialog.setRange(0, 100)
             value = max(0, min(100, int(downloaded * 100 / total)))
             dialog.setValue(value)
+            if self._update_progress_dialog is not dialog:
+                return  # closed by the user while setValue() was handling events
             dialog.setLabelText(tr('正在下载软件更新... {0:.1f} / {1:.1f} MB', downloaded / 1024 / 1024, total / 1024 / 1024))
         else:
             dialog.setRange(0, 0)
@@ -3317,46 +3374,42 @@ class MainWindow(QtWidgets.QMainWindow):
             dialog.setValue(100)
             dialog.setLabelText(tr("下载完成，正在安装更新..."))
         self.statusBar().showMessage(tr('已下载 v{0}，正在安装更新，请稍后重新打开软件。', info.latest_version), 3000)
-        QtCore.QTimer.singleShot(800, lambda: self._launch_downloaded_update(path))
+        cancel_event = self._update_download_cancel
+        QtCore.QTimer.singleShot(800, lambda: self._launch_downloaded_update(path, cancel_event))
 
-    def _on_update_download_job_finished(self, path: str, info: UpdateInfo) -> None:
+    def _on_update_download_job_finished(self, path: str, context: tuple[UpdateInfo, threading.Event]) -> None:
+        info, cancel_event = context
+        if cancel_event.is_set():
+            return  # cancelled just as the last bytes arrived; the verified file is kept for next time
         self._on_update_download_finished(info, path)
 
-    def _on_update_download_job_failed(self, message: str, _info: UpdateInfo) -> None:
+    def _on_update_download_job_failed(self, message: str, context: tuple[UpdateInfo, threading.Event]) -> None:
+        _info, cancel_event = context
+        if cancel_event.is_set():
+            return
         self._on_update_download_failed(message)
 
     def _on_update_download_failed(self, message: str) -> None:
-        dialog = self._update_progress_dialog
-        if dialog is not None:
-            dialog.close()
-            self._update_progress_dialog = None
-        update_button = getattr(self, "update_button", None)
-        if update_button is not None:
-            update_button.setEnabled(True)
-        if self._available_update_info is not None:
-            self._set_update_available_indicator(self._available_update_info, enabled=True)
+        self._update_download_cancel = None
+        self._close_update_progress_dialog()
+        self._restore_update_controls()
         QtWidgets.QMessageBox.warning(self, tr("软件更新失败"), message)
 
     def _clear_update_download_worker(self) -> None:
         self._update_download_job = None
 
-    def _launch_downloaded_update(self, path: str) -> None:
+    def _launch_downloaded_update(self, path: str, cancel_event: threading.Event | None = None) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            return  # the progress window was closed in the pause before installing
+        self._update_download_cancel = None
         try:
             launch_update_and_exit(Path(path))
         except UpdateDownloadError as exc:
-            if self._update_progress_dialog is not None:
-                self._update_progress_dialog.close()
-                self._update_progress_dialog = None
+            self._close_update_progress_dialog()
             QtWidgets.QMessageBox.warning(self, tr("软件更新失败"), str(exc))
-            update_button = getattr(self, "update_button", None)
-            if update_button is not None:
-                update_button.setEnabled(True)
-            if self._available_update_info is not None:
-                self._set_update_available_indicator(self._available_update_info, enabled=True)
+            self._restore_update_controls()
             return
-        if self._update_progress_dialog is not None:
-            self._update_progress_dialog.close()
-            self._update_progress_dialog = None
+        self._close_update_progress_dialog()
         killer = threading.Timer(5.0, lambda: os._exit(0))
         killer.daemon = True
         killer.start()

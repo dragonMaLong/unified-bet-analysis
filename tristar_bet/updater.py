@@ -3,45 +3,114 @@ from __future__ import annotations
 from tristar_bet.i18n import tr
 
 import hashlib
+import http.client
 import os
 import re
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 
 from .update_checker import UpdateInfo
 
 
 ProgressCallback = Callable[[int, int], None]
 
+# Small reads keep the progress display moving on a slow line and let a cancel take
+# effect at once; a full 256 KiB block can take many seconds to arrive.
+_READ_BYTES = 64 * 1024
+_PROGRESS_INTERVAL_S = 0.1
+
 
 class UpdateDownloadError(RuntimeError):
     """Raised when an update package cannot be downloaded or verified."""
 
 
-def download_update(info: UpdateInfo, *, progress_callback: ProgressCallback | None = None) -> Path:
-    url = (info.download_url or "").strip()
-    if not url:
+class UpdateDownloadCancelled(UpdateDownloadError):
+    """Raised when the user stops a download that is under way."""
+
+
+def download_update(
+    info: UpdateInfo,
+    *,
+    progress_callback: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    """Download the installer named by ``info`` and return its verified path.
+
+    Every source in ``info`` is tried in turn until one delivers the file.  Setting
+    ``cancel_event`` (from any thread) stops the transfer and raises
+    ``UpdateDownloadCancelled``.
+    """
+    urls = _download_urls(info)
+    if not urls:
         raise UpdateDownloadError(tr("更新信息中没有可下载的安装包链接。"))
 
     download_dir = _download_dir()
-    download_dir.mkdir(parents=True, exist_ok=True)
     target = download_dir / _download_filename(info)
-    partial = target.with_name(target.name + ".part")
     expected_sha256 = (info.sha256 or "").strip().lower()
 
-    if target.exists() and expected_sha256 and _sha256_file(target) == expected_sha256:
-        size = target.stat().st_size
+    try:
+        download_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise UpdateDownloadError(tr('下载安装包失败：{0}', exc)) from exc
+    try:
+        ready = bool(expected_sha256) and target.exists() and _sha256_file(target) == expected_sha256
+        size = target.stat().st_size if ready else 0
+    except OSError:
+        ready = False  # an unreadable earlier download is simply fetched again
+    if ready:
         if progress_callback is not None:
             progress_callback(size, size)
         return target
 
-    if partial.exists():
-        partial.unlink()
+    # A run that was killed or cancelled leaves its partial file behind, and a process
+    # that is still alive keeps it locked.  Each run therefore writes to a file of its
+    # own: a leftover is removed when it can be and is otherwise simply left alone.
+    _remove_stale_partials(download_dir)
+    partial = download_dir / f"{target.name}.{uuid.uuid4().hex[:8]}.part"
 
+    failures: list[tuple[str, UpdateDownloadError]] = []
+    for url in urls:
+        try:
+            _download_one(url, partial, info, expected_sha256, progress_callback, cancel_event)
+        except UpdateDownloadCancelled:
+            _remove_quietly(partial)
+            raise
+        except UpdateDownloadError as exc:
+            _remove_quietly(partial)
+            failures.append((url, exc))
+            continue
+        try:
+            partial.replace(target)
+        except OSError as exc:  # a problem on this computer; another source would not help
+            _remove_quietly(partial)
+            raise UpdateDownloadError(tr('下载安装包失败：{0}', exc)) from exc
+        return target
+
+    if len(failures) == 1:
+        raise failures[0][1]
+    raise UpdateDownloadError(
+        "\n".join(f"{urlsplit(url).hostname or url}: {error}" for url, error in failures)
+    ) from failures[-1][1]
+
+
+def _download_one(
+    url: str,
+    partial: Path,
+    info: UpdateInfo,
+    expected_sha256: str,
+    progress_callback: ProgressCallback | None,
+    cancel_event: threading.Event | None,
+) -> None:
+    """Fetch ``url`` into ``partial``; raise ``UpdateDownloadError`` unless it is complete and verified."""
+    _raise_if_cancelled(cancel_event)
     request = urllib.request.Request(
         url,
         headers={
@@ -49,46 +118,71 @@ def download_update(info: UpdateInfo, *, progress_callback: ProgressCallback | N
             "User-Agent": f"Unified-BET-Updater/{info.current_version}",
         },
     )
+    digest = hashlib.sha256()
+    downloaded = 0
+    total = 0
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
-            total = int(response.headers.get("Content-Length") or 0)
-            digest = hashlib.sha256()
-            downloaded = 0
+            try:
+                total = max(0, int(response.headers.get("Content-Length") or 0))
+            except ValueError:
+                total = 0
+            read = getattr(response, "read1", None) or response.read
+            last_report = 0.0
             with partial.open("wb") as handle:
                 while True:
-                    chunk = response.read(1024 * 256)
+                    _raise_if_cancelled(cancel_event)
+                    chunk = read(_READ_BYTES)
                     if not chunk:
                         break
                     handle.write(chunk)
                     digest.update(chunk)
                     downloaded += len(chunk)
-                    if progress_callback is not None:
+                    now = time.monotonic()
+                    if progress_callback is not None and now - last_report >= _PROGRESS_INTERVAL_S:
+                        last_report = now
                         progress_callback(downloaded, total)
     except urllib.error.HTTPError as exc:
-        _remove_quietly(partial)
         raise UpdateDownloadError(tr('下载安装包失败：服务器返回 HTTP {0}。', exc.code)) from exc
     except urllib.error.URLError as exc:
-        _remove_quietly(partial)
         reason = getattr(exc, "reason", exc)
         raise UpdateDownloadError(tr('下载安装包失败：无法连接更新源：{0}', reason)) from exc
     except TimeoutError as exc:
-        _remove_quietly(partial)
         raise UpdateDownloadError(tr("下载安装包失败：连接超时。")) from exc
-    except OSError as exc:
-        _remove_quietly(partial)
+    except (OSError, http.client.HTTPException) as exc:
         raise UpdateDownloadError(tr('下载安装包失败：{0}', exc)) from exc
 
-    actual_sha256 = digest.hexdigest()
-    if expected_sha256 and actual_sha256 != expected_sha256:
-        _remove_quietly(partial)
+    if total and downloaded != total:
+        raise UpdateDownloadError(tr("下载安装包失败：连接中断，文件不完整。"))
+    if expected_sha256 and digest.hexdigest() != expected_sha256:
         raise UpdateDownloadError(
             tr("安装包校验失败：下载文件的 SHA256 与更新清单不一致。")
         )
+    if progress_callback is not None:
+        progress_callback(downloaded, total or downloaded)
 
-    if target.exists():
-        target.unlink()
-    partial.replace(target)
-    return target
+
+def _download_urls(info: UpdateInfo) -> list[str]:
+    urls: list[str] = []
+    for url in (info.download_url, *(getattr(info, "fallback_download_urls", None) or ())):
+        url = str(url or "").strip()
+        if url and url not in urls:
+            urls.append(url)
+    return urls
+
+
+def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise UpdateDownloadCancelled(tr("已取消下载更新。"))
+
+
+def _remove_stale_partials(download_dir: Path) -> None:
+    try:
+        leftovers = list(download_dir.glob("*.part"))
+    except OSError:
+        return
+    for leftover in leftovers:
+        _remove_quietly(leftover)
 
 
 def launch_update_and_exit(downloaded_exe: Path) -> None:

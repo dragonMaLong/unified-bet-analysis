@@ -207,7 +207,7 @@ class UpdateJobDeliveryTests(unittest.TestCase):
         info = make_info(update_available=True)
         delivered = []
 
-        def fake_download(_info, progress_callback):
+        def fake_download(_info, progress_callback, cancel_event=None):
             progress_callback(5, 10)
             progress_callback(10, 10)
             return Path(self.temp.name) / 'BET.exe'
