@@ -73,6 +73,10 @@
     .failures td { vertical-align: top; font-size: 13px; }
     .failures .structure div { margin-bottom: 2px; overflow-wrap: anywhere; }
     .failures code { font-size: 12px; }
+    .fold > summary { cursor: pointer; padding: 12px 18px; }
+    .fold > summary h2 { display: inline; margin-right: 10px; }
+    .fold[open] > summary { border-bottom: 1px solid var(--line); }
+    .fold[open] > summary .soft { display: none; }
     .bad { color: #c2410c; } .soft { color: var(--muted); }
     .inferred { color: var(--muted); font-size: 12px; margin-left: 4px; cursor: help; }
     .empty { padding: 18px; color: var(--muted); }
@@ -275,7 +279,8 @@
   </section>
 
   <section aria-labelledby="failure-title">
-    <div class="section-head"><h2 id="failure-title">导入失败明细 · 最近 {{ summary.import_failures|length }} 条</h2></div>
+    <details class="fold">
+    <summary><h2 id="failure-title">导入失败明细 · 最近 {{ summary.import_failures|length }} 条</h2><span class="soft">点击展开</span></summary>
     {% if summary.import_failures %}<div class="table-wrap"><table class="plain failures"><thead><tr><th>时间</th><th>软件 / 版本</th><th>用户ID</th><th>类型</th><th>错误</th><th>中断位置</th><th>文件结构（不含样品名和数据）</th></tr></thead><tbody>
     {% for row in summary.import_failures %}<tr>
       <td>{{ row.occurred_at_local }}</td><td>{{ row.app_label }} {{ row.version }}</td><td>{{ row.user_id }}</td>
@@ -294,6 +299,7 @@
     </tbody></table></div>
     <p class="soft">文件结构只包含固定词表内的列名、工作表名和厂家型号字样；词表外的文字显示为 <code>?</code>，数字显示为 <code>#</code>。</p>
     {% else %}<p class="empty">所选时间内没有导入失败</p>{% endif %}
+    </details>
   </section>
 
   <section aria-labelledby="files-title">

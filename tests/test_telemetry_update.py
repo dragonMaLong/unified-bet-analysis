@@ -136,18 +136,70 @@ class TelemetryUpdateTests(unittest.TestCase):
             MainWindow._initialize_telemetry(receiver)
         create.assert_not_called()
 
-    def test_automatic_update_check_only_shows_indicator_and_no_update_does_not_ask_consent(self):
+    def test_automatic_update_check_shows_indicator_and_startup_prompt_and_no_update_asks_nothing(self):
         receiver = SimpleNamespace(
             _finish_update_check=Mock(), _set_update_available_indicator=Mock(),
-            _show_update_available_dialog=Mock(), statusBar=Mock(return_value=Mock()),
+            _show_update_available_dialog=Mock(), _show_startup_update_prompt=Mock(),
+            statusBar=Mock(return_value=Mock()),
         )
         MainWindow._on_update_check_finished(receiver, UPDATE, False)
         receiver._set_update_available_indicator.assert_called_once_with(UPDATE)
+        receiver._show_startup_update_prompt.assert_called_once_with(UPDATE)
         receiver._show_update_available_dialog.assert_not_called()
+        receiver._show_startup_update_prompt.reset_mock()
+        MainWindow._on_update_check_finished(receiver, replace(UPDATE, update_available=False), False)
+        receiver._show_startup_update_prompt.assert_not_called()
         with patch("tristar_bet.ui.main_window.QtWidgets.QMessageBox.information") as up_to_date:
             MainWindow._on_update_check_finished(receiver, replace(UPDATE, update_available=False), True)
         up_to_date.assert_called_once()
         receiver._show_update_available_dialog.assert_not_called()
+
+    def test_startup_prompt_upgrades_only_when_asked(self):
+        from tristar_bet.ui.main_window import QtWidgets
+        QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        parent = QtWidgets.QWidget()
+        self.addCleanup(parent.deleteLater)
+        parent._download_and_install_update = Mock()
+        seen = {}
+
+        def run(press, info=UPDATE):
+            def exec_(box):
+                seen["text"] = box.text()
+                seen["buttons"] = [button.text() for button in box.buttons()]
+                seen["escape"] = box.escapeButton().text()
+                if press == "close":
+                    box.reject()  # title-bar x / Esc
+                else:
+                    next(button for button in box.buttons() if button.text() == press).click()
+                return 0
+            with patch.object(QtWidgets.QMessageBox, "exec", exec_, create=True), \
+                    patch.object(QtWidgets.QMessageBox, "exec_", exec_, create=True):
+                MainWindow._show_startup_update_prompt(parent, info)
+
+        run("稍后")  # hidden window: no prompt at all
+        self.assertEqual(seen, {})
+        parent.show()
+        for press in ("稍后", "close"):
+            run(press)
+            parent._download_and_install_update.assert_not_called()
+        self.assertEqual((seen["text"], seen["buttons"], seen["escape"]), ("发现新版本！", ["升级", "稍后"], "稍后"))
+        run("升级")
+        parent._download_and_install_update.assert_called_once_with(UPDATE)
+
+        # Declining is remembered per version: no prompt for it at the next start, a newer one asks again.
+        stored = {}
+        parent.settings = SimpleNamespace(value=lambda key, default="": stored.get(key, default),
+                                          setValue=stored.__setitem__)
+        seen.clear()
+        run("稍后")
+        self.assertEqual(stored, {"update_prompt_declined_version": UPDATE.latest_version})
+        seen.clear()
+        run("升级")
+        self.assertEqual(seen, {})
+        newer = replace(UPDATE, latest_version=UPDATE.latest_version + ".1")
+        run("升级", newer)
+        parent._download_and_install_update.assert_called_with(newer)
+        self.assertEqual(seen["text"], "发现新版本！")
 
 
 if __name__ == "__main__":

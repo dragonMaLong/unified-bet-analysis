@@ -86,7 +86,6 @@ from tristar_bet.ui.usage_timer import UsageTimer
 from tristar_bet.telemetry import TelemetryClient, configured_endpoint
 from tristar_bet.import_fingerprint import import_failure_fingerprint
 from tristar_bet import failed_file_upload
-from urllib.parse import urlsplit
 from tristar_bet.ui.telemetry_settings import TelemetrySettingsDialog, startup_environment
 from tristar_bet.ui.plots import (
     ACTIVE_LINE_WIDTH,
@@ -2417,7 +2416,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self._setting_dft_region = False
         self._checking_for_updates = False
         self._update_job: BackgroundNetworkJob | None = None
-        self._failed_file_job: BackgroundNetworkJob | None = None
         self._update_download_job: BackgroundNetworkJob | None = None
         self._update_progress_dialog: QtWidgets.QProgressDialog | None = None
         self._available_update_info: UpdateInfo | None = None
@@ -3091,67 +3089,31 @@ class MainWindow(QtWidgets.QMainWindow):
         box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, tr("部分文件未加载"), text,
                                     QtWidgets.QMessageBox.NoButton, self)
         box.setInformativeText(tr(
-            "点击“发送失败文件”会把未加载的 {0} 个文件原样上传到软件开发者的服务器（{1}），"
-            "用于修复导入问题。文件中包含样品名称和测量数据；不点击则不会发送。",
-            len(files), urlsplit(endpoint).hostname or "",
+            "同意把未加载的 {0} 个文件上传到软件开发者的服务器", len(files),
         ))
-        send_button = box.addButton(tr("发送失败文件"), QtWidgets.QMessageBox.ActionRole)
-        box.setDefaultButton(box.addButton(QtWidgets.QMessageBox.Ok))
+        send_button = box.addButton("OK", QtWidgets.QMessageBox.AcceptRole)
+        # A hidden reject button keeps the title-bar × (and Esc) enabled and makes
+        # them close without sending; with one button they would trigger it instead.
+        close_button = box.addButton(QtWidgets.QMessageBox.Cancel)
+        close_button.hide()
+        box.setEscapeButton(close_button)
+        box.setDefaultButton(send_button)
         box.exec_()
         if box.clickedButton() is send_button:
             self._send_failed_files(endpoint, files)
 
     def _send_failed_files(self, endpoint: str, files: list[tuple[str, str]]) -> None:
-        if self._failed_file_job is not None and self._failed_file_job.is_running():
-            QtWidgets.QMessageBox.information(self, tr("发送失败文件"), tr("上一批文件还在发送，请稍后再试。"))
-            return
+        """Upload in the background and stay silent: no progress and no result dialog,
+        whether or not the files arrive (the job keeps itself alive until it ends)."""
         try:
             install_id, session_id = self._telemetry.identity if self._telemetry is not None else (None, None)
         except Exception:
             install_id = session_id = None
-        job = BackgroundNetworkJob(
-            lambda progress: failed_file_upload.send_failed_files(
-                endpoint, files, app_version=APP_VERSION, install_id=install_id, session_id=session_id,
-                progress=progress),
+        BackgroundNetworkJob(
+            lambda _progress: failed_file_upload.send_failed_files(
+                endpoint, files, app_version=APP_VERSION, install_id=install_id, session_id=session_id),
             "bet-failed-file-upload",
-            len(files),
-        )
-        job.progress.connect(self._on_failed_file_progress)
-        job.finished.connect(self._on_failed_files_sent)
-        job.failed.connect(self._on_failed_files_error)
-        self._failed_file_job = job
-        self.statusBar().showMessage(tr("正在发送失败文件..."))
-        job.start()
-
-    def _on_failed_file_progress(self, index: int, total: int) -> None:
-        self.statusBar().showMessage(tr("正在发送失败文件（{0}/{1}）...", index + 1, total))
-
-    def _on_failed_files_sent(self, not_sent: list, total: int) -> None:
-        self._failed_file_job = None
-        self.statusBar().clearMessage()
-        if not not_sent:
-            QtWidgets.QMessageBox.information(
-                self, tr("发送失败文件"), tr("已发送 {0} 个文件，感谢反馈。开发者会据此修复导入问题。", total))
-            return
-        reasons = {
-            failed_file_upload.TOO_LARGE: tr("文件超过 8 MB"),
-            failed_file_upload.UNREADABLE: tr("无法读取文件"),
-            failed_file_upload.EMPTY: tr("文件为空"),
-            failed_file_upload.BUSY: tr("服务器暂时无法接收"),
-            failed_file_upload.REFUSED: tr("服务器未接收"),
-            failed_file_upload.NETWORK: tr("网络连接失败"),
-        }
-        lines = [f"{Path(path).name}: {reasons.get(reason, reasons[failed_file_upload.NETWORK])}"
-                 for path, reason in not_sent]
-        QtWidgets.QMessageBox.warning(
-            self, tr("发送失败文件"),
-            _with_import_contact(tr("已发送 {0} 个文件，以下 {1} 个未能发送：\n", total - len(not_sent), len(not_sent))
-                                 + "\n".join(lines)))
-
-    def _on_failed_files_error(self, _message: str, _total: int) -> None:
-        self._failed_file_job = None
-        self.statusBar().clearMessage()
-        QtWidgets.QMessageBox.warning(self, tr("发送失败文件"), _with_import_contact(tr("文件未能发送。")))
+        ).start()
 
     def _auto_check_for_updates(self) -> None:
         self.check_for_updates(manual=False)
@@ -3192,9 +3154,38 @@ class MainWindow(QtWidgets.QMainWindow):
         self._set_update_available_indicator(info)
         if not manual:
             self.statusBar().showMessage(tr('发现新版本 v{0}，点击软件更新左侧图标即可更新。', info.latest_version), 8000)
+            self._show_startup_update_prompt(info)
             return
 
         self._show_update_available_dialog(info)
+
+    def _show_startup_update_prompt(self, info: UpdateInfo) -> None:
+        """Ask when the automatic check finds an update, once per new version.
+
+        "Later" and the title-bar × both just close it: the cloud icon stays for
+        whenever the user wants to update, and the same version is not offered
+        again at later starts (a newer one is).
+        """
+        if not self.isVisible():
+            return
+        settings = getattr(self, "settings", None)
+        if settings is not None and str(settings.value("update_prompt_declined_version", "") or "") == info.latest_version:
+            return
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Information)
+        box.setWindowTitle(tr("软件更新"))
+        box.setText(tr("发现新版本！"))
+        box.setInformativeText(tr("当前版本 v{0}\n最新版本 v{1}", info.current_version, info.latest_version))
+        upgrade_button = box.addButton(tr("升级"), QtWidgets.QMessageBox.AcceptRole)
+        later_button = box.addButton(tr("稍后"), QtWidgets.QMessageBox.RejectRole)
+        box.setDefaultButton(upgrade_button)
+        box.setEscapeButton(later_button)
+        exec_func = getattr(box, "exec", box.exec_)
+        exec_func()
+        if box.clickedButton() == upgrade_button:
+            self._download_and_install_update(info)
+        elif settings is not None:
+            settings.setValue("update_prompt_declined_version", info.latest_version)
 
     def _show_pending_update_dialog(self) -> None:
         info = self._available_update_info

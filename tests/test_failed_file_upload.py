@@ -261,8 +261,10 @@ class FailedFileDialogTests(unittest.TestCase):
             shown["text"] = box.text() + "\n" + box.informativeText()
             buttons = {button.text(): button for button in box.buttons()}
             shown["buttons"] = set(buttons)
-            target = buttons["发送失败文件"] if press == "send" else box.button(QtWidgets.QMessageBox.Ok)
-            target.click()
+            shown["visible"] = {button.text() for button in box.buttons() if not button.isHidden()}
+            shown["escape"] = box.escapeButton()
+            # Closing with the title-bar × or Esc activates the escape button.
+            (buttons["OK"] if press == "send" else box.escapeButton()).click()
             return 0
 
         with patch("tristar_bet.ui.main_window.configured_endpoint", return_value=endpoint), \
@@ -274,14 +276,15 @@ class FailedFileDialogTests(unittest.TestCase):
     def test_send_button_states_what_is_sent_and_sends_only_when_pressed(self):
         shown, plain = self.show([(self.path, "parse_error")])
         plain.assert_not_called()
-        self.assertIn("dragonscience.top", shown["text"])
-        self.assertIn("样品名称和测量数据", shown["text"])
-        self.assertIn("不点击则不会发送", shown["text"])
+        self.assertIn("同意把未加载的 1 个文件上传到软件开发者的服务器", shown["text"])
+        self.assertEqual(shown["visible"], {"OK"})
+        self.assertIsNot(shown["escape"], None)
+        self.assertNotEqual(shown["escape"].text(), "OK")
         self.receiver._send_failed_files.assert_called_once_with(
             "https://dragonscience.top/bet-telemetry/api/v1/failed-files", [(self.path, "parse_error")])
 
     def test_closing_the_dialog_sends_nothing(self):
-        self.show([(self.path, "parse_error")], press="ok")
+        self.show([(self.path, "parse_error")], press="close")
         self.receiver._send_failed_files.assert_not_called()
 
     def test_plain_warning_without_a_server_or_a_readable_file(self):
@@ -292,18 +295,34 @@ class FailedFileDialogTests(unittest.TestCase):
             plain.reset_mock()
         self.receiver._send_failed_files.assert_not_called()
 
-    def test_result_messages(self):
-        receiver = SimpleNamespace(_failed_file_job=object(), statusBar=lambda: Mock())
-        with patch.object(QtWidgets.QMessageBox, "information") as information, \
-                patch.object(QtWidgets.QMessageBox, "warning") as warning:
-            MainWindow._on_failed_files_sent(receiver, [], 2)
-            self.assertIn("已发送 2 个文件", information.call_args.args[2])
-            self.assertIsNone(receiver._failed_file_job)
-            MainWindow._on_failed_files_sent(receiver, [(self.path, upload.TOO_LARGE)], 2)
-            text = warning.call_args.args[2]
-            self.assertIn("sample.qps: 文件超过 8 MB", text)
-            self.assertIn("已发送 1 个文件，以下 1 个未能发送", text)
-            self.assertNotIn(self.temporary.name, text)
+    def test_sending_is_silent_whatever_the_outcome(self):
+        receiver = SimpleNamespace(_telemetry=None)
+        done = threading.Event()
+        outcomes = iter(([], [(self.path, upload.NETWORK)], RuntimeError("boom")))
+
+        def fake_send(*_args, **_kwargs):
+            try:
+                outcome = next(outcomes)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+            finally:
+                done.set()
+
+        with patch.object(upload, "send_failed_files", side_effect=fake_send) as send, \
+                patch.object(QtWidgets.QMessageBox, "information") as information, \
+                patch.object(QtWidgets.QMessageBox, "warning") as warning, \
+                patch.object(QtWidgets.QMessageBox, "exec_") as shown:
+            for _ in range(3):
+                done.clear()
+                MainWindow._send_failed_files(receiver, "https://x.test/api/v1/failed-files", [(self.path, "parse_error")])
+                self.assertTrue(done.wait(10))
+                for _ in range(20):
+                    self.app.processEvents()
+            self.assertEqual(send.call_count, 3)
+            self.assertNotIn("progress", send.call_args.kwargs)
+            for dialog in (information, warning, shown):
+                dialog.assert_not_called()
 
 
 if __name__ == "__main__":
