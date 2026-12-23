@@ -63,6 +63,7 @@ from tristar_bet.analysis import (
     t_plot_analysis_by_thickness,
     thickness_nm,
 )
+from tristar_bet.belsorp import looks_like_bel_csv
 from tristar_bet.dft_models import dft_model_options, dft_model_spec
 from tristar_bet.quantachrome import load_qps
 from tristar_bet.quantachrome_dft import VALIDATED_GAI_MODELS
@@ -894,7 +895,7 @@ class SampleTableWidget(QtWidgets.QTableWidget):
             if not url.isLocalFile():
                 continue
             path = Path(url.toLocalFile())
-            if path.is_file() and path.suffix.lower() in (".smp", ".raw", ".jwgbt", ".dat", ".qps", ".xls", ".xlsx", ".xlsm"):
+            if path.is_file() and path.suffix.lower() in SUPPORTED_DATA_SUFFIXES:
                 paths.append(str(path))
         return paths
 
@@ -1112,7 +1113,8 @@ PORE_VOLUME_METHOD_BJH = "bjh"
 PORE_VOLUME_METHOD_DH = "dh"
 PORE_VOLUME_METHOD_HK = "hk"
 PORE_VOLUME_METHOD_DFT = "dft"
-SUPPORTED_DATA_SUFFIXES = (".smp", ".raw", ".jwgbt", ".dat", ".qps", ".xls", ".xlsx", ".xlsm")
+# One list for the file dialogs, the folder scan and drag and drop. ".csv" is the BELSORP isotherm export.
+SUPPORTED_DATA_SUFFIXES = (".smp", ".raw", ".jwgbt", ".dat", ".qps", ".xls", ".xlsx", ".xlsm", ".csv")
 BET_DEFAULT_RANGE = (0.05, 0.30)
 BET_PLOT_RANGE = (0.0, 1.0)
 LANGMUIR_DEFAULT_RANGE = (0.05, 0.30)
@@ -1899,6 +1901,8 @@ class FileImportDialog(QtWidgets.QDialog):
                 path
                 for path in directory.iterdir()
                 if path.is_file() and path.suffix.lower() in SUPPORTED_DATA_SUFFIXES and self._path_key(path) not in selected
+                # Of the CSV files in a folder only BELSORP isotherm exports are listed.
+                and (path.suffix.lower() != ".csv" or looks_like_bel_csv(path))
             ]
         except OSError as exc:
             QtWidgets.QMessageBox.warning(self, tr("无法读取文件夹"), str(exc))
@@ -3006,9 +3010,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _load_file_with_telemetry(self, path: str):
         extension = Path(path).suffix.lower().lstrip(".")
         parsers = {"smp": "micromeritics", "raw": "jwgb", "dat": "bel", "qps": "quantachrome",
-                   "xls": "excel", "xlsx": "excel", "xlsm": "excel"}
+                   "xls": "excel", "xlsx": "excel", "xlsm": "excel", "csv": "bel"}
         parser = parsers.get(extension, "unknown")
-        if extension not in parsers:
+        if extension not in parsers or extension == "csv":
+            # The statistics schema has no "csv" extension; the parser field still says BEL.
             extension = "other"
         started = time.monotonic()
         error_code = "none"

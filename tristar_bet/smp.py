@@ -86,7 +86,8 @@ def load_file(path: str | Path) -> TriStarResult:
     text ``.raw`` exports go to :func:`tristar_bet.jwgb_raw.load_jwgb_raw`; MicrotracBEL
     BELMaster ``.dat`` exports go to :func:`tristar_bet.belmaster.load_dat`;
     Quantachrome Autosorb iQ ``.qps`` files go to
-    :func:`tristar_bet.quantachrome.load_qps`; official Excel report
+    :func:`tristar_bet.quantachrome.load_qps`; BELSORP ``.csv`` isotherm exports go to
+    :func:`tristar_bet.belsorp.load_bel_csv`; official Excel report
     workbooks go to :func:`tristar_bet.excel_import.load_excel`.
     """
     suffix = Path(path).suffix.lower()
@@ -102,6 +103,11 @@ def load_file(path: str | Path) -> TriStarResult:
         from .belmaster import load_dat
 
         return load_dat(path)
+    if suffix == ".csv":
+        # Only the BELSORP (BELMaster) isotherm CSV is known; any other CSV is refused with the reason.
+        from .belsorp import load_bel_csv
+
+        return load_bel_csv(path)
     if suffix == ".qps":
         from .quantachrome import load_qps
 

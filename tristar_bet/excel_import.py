@@ -79,6 +79,15 @@ class OfficialExcelParser:
     def parse(self, path: str | Path) -> TriStarResult:
         file_path = Path(path)
         workbook = _read_workbook(file_path)
+        # BELSORP AdsDes reports and MAX G measurement records are recognised by their own structure
+        # before the generic label scan, which would misread their label rows. The older "Isotherm"
+        # sheet keeps its existing branch below.
+        if not any(sheet.name.lower() == "isotherm" for sheet in workbook.sheets):
+            from .belsorp import workbook_result
+
+            bel_result = workbook_result(file_path, ((sheet.name, sheet.values) for sheet in workbook.sheets))
+            if bel_result is not None:
+                return bel_result
         labels = _collect_labels(workbook.sheets)
         _add_quantachrome_text_labels(workbook, labels)
         _add_jwgb_labels(workbook, labels)
@@ -1093,20 +1102,25 @@ def _read_xls(path: Path) -> ExcelWorkbook:
     except Exception as exc:
         raise ExcelParseError(f"Unsupported or corrupt .xls workbook: {path}") from exc
     sheets = []
-    for sheet in book.sheets():
-        rows = []
-        for row_index in range(sheet.nrows):
-            values = []
-            for column_index in range(sheet.ncols):
-                cell = sheet.cell(row_index, column_index)
-                if cell.ctype == xlrd.XL_CELL_EMPTY:
-                    values.append(None)
-                elif cell.ctype == xlrd.XL_CELL_DATE:
-                    values.append(_xlrd_datetime(cell.value, book.datemode))
-                else:
-                    values.append(cell.value)
-            rows.append(values)
-        sheets.append(SheetGrid(name=sheet.name, values=rows))
+    try:
+        for sheet in book.sheets():
+            rows = []
+            for row_index in range(sheet.nrows):
+                values = []
+                for column_index in range(sheet.ncols):
+                    cell = sheet.cell(row_index, column_index)
+                    if cell.ctype == xlrd.XL_CELL_EMPTY:
+                        values.append(None)
+                    elif cell.ctype == xlrd.XL_CELL_DATE:
+                        values.append(_xlrd_datetime(cell.value, book.datemode))
+                    else:
+                        values.append(cell.value)
+                rows.append(values)
+            sheets.append(SheetGrid(name=sheet.name, values=rows))
+    finally:
+        # An on-demand workbook keeps the file mapped until released (Windows then
+        # refuses to delete, rename or overwrite the imported file).
+        book.release_resources()
     if not sheets:
         raise ExcelParseError(f"Workbook has no sheets: {path}")
     return ExcelWorkbook(sheets=sheets)

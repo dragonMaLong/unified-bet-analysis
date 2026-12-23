@@ -43,8 +43,9 @@ SUPPORTED_INSTRUMENTS: tuple[SupportedInstrument, ...] = (
                         "SMP、XLS", LEVEL_VERIFIED,
                         "仅物理吸附；N2、Ar、Kr、CO2、正丁烷/戊烷/己烷共 18 份示例已与 MicroActive 逐点核对。"
                         "暖区按 298 K 近似，部分样品吸附量偏差约 0.03%–0.09%；Kr 的 t-Plot 偏差约 5%。"),
-    SupportedInstrument("MicrotracBEL", "BELSORP（BELMaster 导出）",
-                        "DAT、XLS、XLSX", LEVEL_VERIFIED, ""),
+    SupportedInstrument("MicrotracBEL", "BELSORP（BELMaster 导出，英文/日文）；BELSORP MAX G 测量记录",
+                        "DAT、XLS、XLSX、CSV", LEVEL_VERIFIED,
+                        "32 份公开样例与 1 份 MAX G 测量记录已逐点核对；NDAT、MCS 原始文件与简体中文导出未验证。"),
     SupportedInstrument("Quantachrome 康塔", "Autosorb iQ / QuadraSorb；NovaWin 11.02 Excel 报告",
                         "QPS、XLSX", LEVEL_VERIFIED, ""),
     SupportedInstrument("贝士德 BSD", "BSD-660MC（V.9.1.15.0）",

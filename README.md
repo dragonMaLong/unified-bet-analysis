@@ -27,7 +27,7 @@
 | Micromeritics ASAP 2460 | ASAP 2460；`Version 3.01` 单工作表并排报表已验证 | `SMP`、`XLS`、`XLSX`、`XLSM` | 支持 ASAP 等温线与官方 Excel 导出，包括单工作表内并排的等温线、BET、t-Plot 和孔径报表区块。读取报告明确选点；无明确选点的原始 SMP 仍保留 ASAP 2460 区间规则。 |
 | Micromeritics ASAP 2020 | ASAP 2020 `V4.04` | `SMP` | 支持旧版 ASAP 2020 SMP 的等温线、样品信息和测量自由空间读取；BET 使用文件保存的报告区间并兼容旧版两点拟合。 |
 | Micromeritics ASAP 2020 Plus | ASAP 2020 Plus，含 `Version 2.00` 重新保存的 SMP | `SMP`、`XLS`、`XLSX`、`XLSM` | 支持原始/导出数据读取与统一分析；Entered / Measured 自由空间已验证，Calculated 暂不支持。 |
-| MicrotracBEL BELSORP（BELMaster） | BELMaster DAT / Excel 导出 | `DAT`、`XLS`、`XLSX`、`XLSM` | 支持 BELMaster 等温线导入，并进入统一 BET / Langmuir / t-Plot / BJH 分析流程。 |
+| MicrotracBEL BELSORP（BELMaster） | BELMaster DAT / Excel / CSV 导出（英文、日文）；BELSORP MAX G 详细测量记录 | `DAT`、`XLS`、`XLSX`、`XLSM`、`CSV` | 支持 BELMaster 等温线导入，并进入统一 BET / Langmuir / t-Plot / BJH 分析流程。DAT 的各版本文件头（含无型号、`Instrument ID`、日文 `装置情報`）、`AdsDes` 工作表与 CSV（5 列 / 7 列，`cm³(STP)/g`、`mol/g`）以及 MAX G 测量记录（只取编号的平衡点，逐点使用实测 P0）已用 32 份公开样例和 1 份实测工作簿逐点核对。原生 `NDAT` / `MCS` 与简体中文导出尚无样例，未验证；其他来源的 CSV 不支持。 |
 | Quantachrome Autosorb iQ | Autosorb iQ / QuadraSorb；QPS、NovaWin `version 11.02` 文本型 Excel 报告已验证 | `QPS`、`XLSX` | 支持 QPS 原始等温线导入；支持 NovaWin 文本型 Excel 报告读取等温线，并在 Broekhoff-De Boer 厚度 + 标准修正下直接采用官方 BJH adsorption/desorption 表。 |
 | 贝士德 BSD-660 | BSD-660MC，软件 `V.9.1.15.0 Date 26.04.28` 已验证 | `XLS`、`XLSX`、`XLSM` | 支持官方 Excel 导出；BET、Langmuir、t-Plot 已按 BSD 报表口径复现，BJH 默认读取官方逐点表，孔容递推仍在反推中。 |
 | 精微高博 | APAS1000_ZQ / Matrix1000 文本 RAW；`Info / Isotherm / BET Surface Area / Langmuir Surface Area / t-Plot / BJH` 多 sheet 官方 Excel 导出已验证 | `RAW`、`XLSX` | RAW 读取吸脱附等温线、样品质量、气体、日期和分析时长；`MAP` 点作为原厂多点 BET 选点，少于 3 点时明确报告无有效多点结果；另按名义压力计算单点 BET。官方 Excel 导入保留原厂点号、算法参数与校验表。 |
@@ -70,7 +70,7 @@ Gemini VII 2390（V1.00）和 ASAP 2425（Version 1.00）的 SMP 也可读取，
 ## 当前功能
 
 - 设置中可即时切换简体中文 / English，默认中文，语言选择在下次启动时保留；界面和 Excel / PDF 导出随所选语言显示。导入时生成的说明文字保留导入时的语言，重新导入后更新。
-- 读取上表所列的 SMP / RAW / XLS(X/M) / DAT / QPS 文件。
+- 读取上表所列的 SMP / RAW / XLS(X/M) / DAT / QPS 文件，以及 BELSORP 的 CSV 等温线导出。
 - 通过左右双栏导入窗口批量选择文件，顶部保留“选择文件夹”和“刷新”两个按钮。Windows 下使用系统原生文件浏览窗口，保留熟悉的地址栏、侧边栏和文件列表；详细信息视图在“名称”后显示“类型”，保留文件夹已有的 Mic Description、Mic States 等其他列及列宽。窗口提供“添加”“选择文件夹”“取消”：可用 Ctrl / Shift 多选文件并点击“添加”直接加入右栏，重复文件自动去重；也可只选择文件夹，返回后在左栏按文件名、格式、修改时间、大小排序并筛选，再挑选待导入文件。支持已导入文件回显、多选移动和待导入顺序调整，确认列表后点击“开始导入”。
 - 多样品导入、显示、隐藏、排序、删除和拖拽调整顺序。
 - 样品列表冻结前两列，便于横向滚动时查看样品名称。
@@ -142,7 +142,7 @@ python app.py --ui
 
 ## 命令行解析
 
-解析单个文件（SMP / RAW / XLS / XLSX / XLSM / DAT / QPS）：
+解析单个文件（SMP / RAW / XLS / XLSX / XLSM / DAT / QPS / BELSORP CSV）：
 
 ```
 python app.py path\to\sample.SMP

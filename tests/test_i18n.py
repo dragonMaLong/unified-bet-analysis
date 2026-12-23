@@ -20,8 +20,8 @@ from tristar_bet import i18n
 ROOT = Path(__file__).resolve().parents[1]
 CJK = re.compile(r"[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]")
 PLACEHOLDER = re.compile(r"\{\d+(?:![rsa])?(?::[^{}]*)?\}")
-# Parsers match these Chinese labels inside vendor files; they are data, never shown.
-DATA_ONLY_FILES = {"excel_import.py", "i18n.py"}
+# Parsers match these Chinese and Japanese labels inside vendor files; they are data, never shown.
+DATA_ONLY_FILES = {"excel_import.py", "i18n.py", "belmaster.py", "belsorp.py"}
 ASAP_EXAMPLE = Path(r"C:\ASAP 2020 Plus\data\Silica Alumina Reference Material with Nitrogen.SMP")
 
 
