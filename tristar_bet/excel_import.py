@@ -5,6 +5,7 @@ import re
 import warnings
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -39,8 +40,9 @@ class SheetGrid:
     def nrows(self) -> int:
         return len(self.values)
 
-    @property
+    @cached_property
     def ncols(self) -> int:
+        # Cached: table searches ask for it once per row, which made long sheets quadratic.
         return max((len(row) for row in self.values), default=0)
 
     def cell(self, row: int, column: int) -> Any:
@@ -1773,20 +1775,13 @@ def _is_bsd_workbook(workbook: ExcelWorkbook) -> bool:
 
 
 def _is_jwgb_workbook(workbook: ExcelWorkbook) -> bool:
-    names = {sheet.name.strip().lower() for sheet in workbook.sheets}
-    required = {
-        "info",
-        "isotherm",
-        "bet surface area",
-        "langmuir surface area",
-        "t-plot",
-        "bjh adsorption",
-        "bjh desorption",
-    }
-    if not required.issubset(names):
-        return False
+    # Only "Info" and "Isotherm" are always exported: the report sheets (BET, Langmuir, t-Plot, BJH)
+    # depend on which analyses the operator ticked, so their absence must not reject the workbook.
     info = _jwgb_info_labels(workbook)
-    return all(key in info for key in ("样品名称", "吸附质", "质量", "BET Surface Area"))
+    if not all(key in info for key in ("样品名称", "吸附质", "质量")):
+        return False
+    sheet = next((item for item in workbook.sheets if item.name.strip().lower() == "isotherm"), None)
+    return sheet is not None and OfficialExcelParser._find_jwgb_isotherm_table(sheet) is not None
 
 
 def _jwgb_info_labels(workbook: ExcelWorkbook) -> dict[str, Any]:
@@ -1800,8 +1795,19 @@ def _jwgb_info_labels(workbook: ExcelWorkbook) -> dict[str, Any]:
         label = _as_clean_string(row[0])
         if not label:
             continue
+        label = _JWGB_ENGLISH_INFO_LABELS.get(label, label)
+        match = re.fullmatch(r"Total Pore Volume at p/p0 = (\d\.\d+)", label)
+        if match:
+            label = f"吸附总孔体积在P/Po为{match[1]}"
         labels[label] = row[1] if len(row) > 1 else None
     return labels
+
+
+# The English interface of the vendor software writes the same Info sheet with these labels.
+_JWGB_ENGLISH_INFO_LABELS = {
+    "Project": "送样单位", "Sample": "样品名称", "Charge Name": "样品编号", "Adsorbate": "吸附质",
+    "Sample Weight": "质量", "Started Time": "开始时间", "Stoped Time": "结束时间", "Stopped Time": "结束时间",
+}
 
 
 def _jwgb_adsorption_pressure_by_id(workbook: ExcelWorkbook) -> dict[int, float]:
@@ -1857,6 +1863,11 @@ def _jwgb_bjh_distribution_rows(workbook: ExcelWorkbook, phase: str) -> list[dic
     if sheet is None:
         return []
     rows: list[dict[str, float]] = []
+    # Newer exports drop the incremental "dV" column and add area columns, which shifts every
+    # later column; such a table is not read as the older layout.
+    headers = [_as_clean_string(sheet.cell(0, column)) for column in range(7)]
+    if headers[2:] != ["D (nm)", "dV", "sum_dV", "dV/dD", "dV/dlogD"]:
+        return []
     for row_index in range(1, sheet.nrows):
         point_id = _number(sheet.cell(row_index, 0))
         diameter = _number(sheet.cell(row_index, 2))

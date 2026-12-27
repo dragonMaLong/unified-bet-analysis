@@ -82,7 +82,8 @@ def load_smp(path: str | Path) -> TriStarResult:
 def load_file(path: str | Path) -> TriStarResult:
     """Load any supported instrument file, dispatching on its extension.
 
-    Micromeritics ``.smp`` containers go to :func:`load_smp`; JWGB/APAS
+    Micromeritics ``.smp`` containers go to :func:`load_smp`; JWGB ``.jwgbt`` / ``.jwgbp`` files go to
+    their native readers; JWGB/APAS
     text ``.raw`` exports go to :func:`tristar_bet.jwgb_raw.load_jwgb_raw`; MicrotracBEL
     BELMaster ``.dat`` exports go to :func:`tristar_bet.belmaster.load_dat`;
     Quantachrome Autosorb iQ ``.qps`` files go to
@@ -95,6 +96,10 @@ def load_file(path: str | Path) -> TriStarResult:
         from .jwgb_native import load_jwgb_native
 
         return load_jwgb_native(path)
+    if suffix == ".jwgbp":
+        from .jwgb_project import load_jwgb_project
+
+        return load_jwgb_project(path)
     if suffix in {".xls", ".xlsx", ".xlsm"}:
         from .excel_import import load_excel
 

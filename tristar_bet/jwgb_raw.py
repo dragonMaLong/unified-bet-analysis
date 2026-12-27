@@ -48,6 +48,10 @@ class JwgbRawParser:
 
         points = self._build_isotherm(rows, sample_mass)
         gas_text = labels.get("GASTYPE", "")
+        gas_assumed = not gas_text.strip()
+        if gas_assumed:
+            # The short export has no GASTYPE line; these instruments measure nitrogen at 77 K by default.
+            gas_text = "Nitrogen"
         adsorptive_short, adsorptive_name, bath_temperature = self._gas_properties(gas_text)
         sample_name = labels.get("SAMPLE ID", "").strip() or file_path.stem
         operator = labels.get("OPERATOR", "").strip()
@@ -111,6 +115,8 @@ class JwgbRawParser:
             "sample_saved_raw": modified_raw,
             "sample_saved_time_source": "file last modified time",
         }
+        if gas_assumed:
+            method_options["jwgb_raw_adsorptive_source"] = "assumed nitrogen at 77.35 K (no GASTYPE line in the file)"
         bet_point_ids = [index for index, (_relative, _volume, code) in enumerate(rows, start=1) if code == "MAP"]
         if bet_point_ids:
             method_options.update(
@@ -176,7 +182,8 @@ class JwgbRawParser:
         return (
             any(line.startswith("REPORT FOR STATION ") for line in normalized)
             and any(JwgbRawParser._is_table_header(line) for line in normalized)
-            and any(line.startswith("GASTYPE:") for line in normalized)
+            # Short exports leave out GASTYPE (and the date/time lines); the weight line is always there.
+            and any(line.startswith(("GASTYPE:", "SAMPLE WEIGHT")) for line in normalized)
         )
 
     @staticmethod
@@ -232,9 +239,9 @@ class JwgbRawParser:
         peak_index = max(range(len(rows)), key=lambda index: rows[index][0])
         points: list[IsothermPoint] = []
         for index, (relative, raw_volume, code) in enumerate(rows, start=1):
-            if code == "DP":
+            if code in {"DP", "D"}:
                 phase = "desorption"
-            elif code in {"AP", "MAP", "ADPV"}:
+            elif code in {"AP", "MAP", "ADPV", "A", "AD"}:
                 phase = "adsorption"
             else:
                 phase = "adsorption" if index - 1 <= peak_index else "desorption"

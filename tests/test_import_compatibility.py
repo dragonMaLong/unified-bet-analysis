@@ -275,3 +275,154 @@ class LegacyAsap2020ImportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JwgbShortExportTests(unittest.TestCase):
+    """Exports with only the isotherm: a RAW without GASTYPE and a workbook without the report sheets."""
+
+    RAW = (
+        "REPORT FOR STATION 1\nSAMPLE ID Zn-8\nSAMPLE WEIGHT 1\nP/Po\tVOLUME (cc)\n"
+        "0\t58.6534\t\t\tA\n8.19755e-9\t117.259\t\t\tA\n0.0594486\t458.968\t\t\tA\n0.110759\t475.169\t\t\tA\n"
+        "0.165223\t483.211\t\t\tA\n0.220826\t488.076\t\t\tA\n0.275494\t495.306\t\t\tA\n1.0341\t568.44\t\t\tAD\n"
+        "0.961899\t558.994\t\t\tD\n0.149923\t480.952\t\t\tD\n"
+    )
+    ROWS = [
+        ("1", "0.00000000", "0.00000000", "58.65339", "100.000", "10:55:08"),
+        ("2", "0.00000082", "0.00000001", "117.25885", "100.000", "11:32:12"),
+        ("8", "5.94485548", "0.05944855", "458.96822", "100.000", "14:50:24"),
+        ("9", "11.07590460", "0.11075905", "475.16889", "100.000", "15:01:01"),
+        ("10", "16.52230369", "0.16522304", "483.21067", "100.000", "15:07:36"),
+        ("11", "22.08263566", "0.22082636", "488.07605", "100.000", "15:11:56"),
+        ("12", "27.54937990", "0.27549380", "495.30599", "100.000", "15:35:00"),
+        ("25", "103.41037455", "1.03410375", "568.44032", "100.000", "16:38:28"),
+        ("---",) * 6,
+        ("1", "103.41037455", "1.03410375", "568.44032", "100.000", "16:38:29"),
+        ("2", "96.18987759", "0.96189878", "558.99354", "100.000", "16:41:55"),
+        ("14", "14.99234772", "0.14992348", "480.95164", "100.000", "17:58:01"),
+    ]
+
+    CHINESE_INFO = (("送样单位",), ("样品名称",), ("样品编号", "Zn-8"), ("吸附质", "N2"), ("质量", "0.0222(g)"),
+                    ("开始时间", "2026-10-23 10:14:11"), ("结束时间", "2026-10-23 18:52:13"),
+                    ("BET Surface Area", "1521.496", "(m2/g)"))
+    ENGLISH_INFO = (("Project", ""), ("Sample", ""), ("Charge Name", "Zn-8"), ("Adsorbate", "N2"),
+                    ("Sample Weight", "0.0222(g)"), ("Started Time", "2026-10-23 10:14:11"),
+                    ("Stoped Time", "2026-10-23 18:52:13"), ("BET Surface Area", 1521.496, "m²/g"),
+                    ("Total Pore Volume at p/p0 = 0.99000", 0.87, "(cm³/g)"))
+
+    def _workbook(self, directory: str, *, info: bool = True, rows=None, trace_rows: int = 0, bjh=()) -> Path:
+        from openpyxl import Workbook
+
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "Info"
+        if info:
+            for row in rows or self.CHINESE_INFO:
+                sheet.append(row)
+        if bjh:
+            pores = book.create_sheet("BJH Adsorption")
+            for row in bjh:
+                pores.append(row)
+        if trace_rows:
+            trace = book.create_sheet("Equilibration")
+            trace.append(("Index", "Time(s)", "Total Time(s)", "Pressure(kPa)"))
+            for number in range(trace_rows):
+                trace.append((1, 1, number, 0.5))
+        table = book.create_sheet("Isotherm")
+        table.append(("ID", "p (kPa)", "p/p0", "V (cm3/g STP)", "p0 (kPa)", "Time"))
+        for row in self.ROWS:
+            table.append(row)
+        fit = book.create_sheet("BET Surface Area")
+        fit.append(("ID", "p/p0", "V (cm3/g STP)", "1/[V(Po/P-1)]"))
+        for row in self.ROWS[2:7]:
+            fit.append((row[0], row[2], row[3], "0.0001"))
+        path = Path(directory) / "Zn-2.xlsx"
+        book.save(path)
+        return path
+
+    def test_raw_without_gastype_is_read_as_nitrogen_with_branch_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Zn-2.raw"
+            path.write_text(self.RAW, encoding="ascii")
+            result = load_file(path)
+
+        self.assertEqual(result.sample.sample_name, "Zn-8")
+        self.assertEqual(result.sample.sample_mass_g, 1.0)
+        # The zero-pressure row has no usable relative pressure and is left out.
+        self.assertEqual([point.phase for point in result.isotherm], ["adsorption"] * 7 + ["desorption"] * 2)
+        self.assertEqual(result.isotherm[1].quantity_adsorbed_cm3_g_stp, 458.968)
+        self.assertEqual(result.run_conditions.adsorptive_short, "N2")
+        self.assertEqual(result.run_conditions.bath_temperature_K, 77.35)
+        self.assertIn("assumed nitrogen", result.method_options["jwgb_raw_adsorptive_source"])
+        self.assertNotIn("jwgb_raw_bet_fit_point_ids", result.method_options)
+
+    def test_raw_with_gastype_does_not_record_an_assumption(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.raw"
+            path.write_text(JWGB_RAW, encoding="ascii")
+            result = load_file(path)
+        self.assertNotIn("jwgb_raw_adsorptive_source", result.method_options)
+
+    def test_raw_without_weight_and_gastype_is_still_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "other.raw"
+            path.write_text("REPORT FOR STATION 1\nP/Po\tVOLUME (cc)\n0.1\t2\n0.2\t3\n0.3\t4\n", encoding="ascii")
+            with self.assertRaises(JwgbRawParseError):
+                load_file(path)
+
+    def test_workbook_with_only_info_isotherm_and_bet_sheets(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = load_file(self._workbook(directory))
+
+        self.assertEqual(result.method_options["instrument_manufacturer"], "JWGB")
+        self.assertEqual(result.method_options["excel_import_source"], "jwgb:Isotherm")
+        self.assertEqual(result.sample.sample_name, "Zn-2")
+        self.assertEqual(result.sample.sample_mass_g, 0.0222)
+        self.assertEqual(result.run_conditions.adsorptive_short, "N2")
+        self.assertEqual([point.phase for point in result.isotherm], ["adsorption"] * 8 + ["desorption"] * 3)
+        self.assertEqual(result.isotherm[2].quantity_adsorbed_cm3_g_stp, 458.96822)
+        self.assertEqual(result.method_options["jwgb_bet_fit_point_ids"], [8, 9, 10, 11, 12])
+        self.assertEqual(result.method_options["excel_bet_surface_area_m2_g"], 1521.496)
+        fit = bet_analysis(result, *automatic_bet_range(result))
+        self.assertEqual(fit.point_count, 5)
+        self.assertAlmostEqual(fit.surface_area_m2_g or 0.0, 1521.5, delta=0.5)
+
+    def test_english_interface_workbook_with_a_long_process_trace(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._workbook(directory, rows=self.ENGLISH_INFO, trace_rows=20000)
+            started = time.monotonic()
+            result = load_file(path)
+            elapsed = time.monotonic() - started
+
+        self.assertEqual(result.method_options["excel_import_source"], "jwgb:Isotherm")
+        self.assertEqual(result.sample.sample_mass_g, 0.0222)
+        self.assertEqual(result.run_conditions.adsorptive_short, "N2")
+        self.assertEqual(result.header.created_time, "2026-10-23 10:14:11")
+        self.assertEqual(result.method_options["test_completed_time"], "2026-10-23 18:52:13")
+        self.assertEqual(result.method_options["excel_bet_surface_area_m2_g"], 1521.496)
+        self.assertEqual(result.method_options["jwgb_total_pore_volume_cm3_g"], 0.87)
+        self.assertEqual(result.point_count, 11)
+        # A sheet of this length used to take minutes (the column count was recomputed for every row).
+        self.assertLess(elapsed, 30.0)
+
+    def test_newer_bjh_sheet_layout_is_not_read_as_the_older_one(self) -> None:
+        newer = (("ID", "Pore Range", "D (nm)", "sum_dV", "dV/dD", "dV/dlogD", "sum_dS", "dS/dD", "dS/dlogD"),
+                 (11, "2.02-2.15", 2.09, 0.0014, 0.00436, 0.02094, 2.87306, 8.3436, 40.10957))
+        older = (("ID", "孔径范围", "D (nm)", "dV", "sum_dV", "dV/dD", "dV/dlogD"),
+                 ("12", "2.02-2.17", "2.10", "0.02835", "0.04803", "0.19042", "0.91885"))
+        with tempfile.TemporaryDirectory() as directory:
+            new_result = load_file(self._workbook(directory, rows=self.ENGLISH_INFO, bjh=newer))
+        with tempfile.TemporaryDirectory() as directory:
+            old_result = load_file(self._workbook(directory, bjh=older))
+        self.assertNotIn("jwgb_bjh_adsorption_rows", new_result.method_options)
+        rows = old_result.method_options["jwgb_bjh_adsorption_rows"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["cumulative_pore_volume_cm3_g"], 0.04803)
+
+    def test_workbook_without_the_info_labels_is_not_taken_for_jwgb(self) -> None:
+        from tristar_bet.excel_import import ExcelParseError
+
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ExcelParseError):
+                load_file(self._workbook(directory, info=False))

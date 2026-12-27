@@ -1114,7 +1114,7 @@ PORE_VOLUME_METHOD_DH = "dh"
 PORE_VOLUME_METHOD_HK = "hk"
 PORE_VOLUME_METHOD_DFT = "dft"
 # One list for the file dialogs, the folder scan and drag and drop. ".csv" is the BELSORP isotherm export.
-SUPPORTED_DATA_SUFFIXES = (".smp", ".raw", ".jwgbt", ".dat", ".qps", ".xls", ".xlsx", ".xlsm", ".csv")
+SUPPORTED_DATA_SUFFIXES = (".smp", ".raw", ".jwgbt", ".jwgbp", ".dat", ".qps", ".xls", ".xlsx", ".xlsm", ".csv")
 BET_DEFAULT_RANGE = (0.05, 0.30)
 BET_PLOT_RANGE = (0.0, 1.0)
 LANGMUIR_DEFAULT_RANGE = (0.05, 0.30)
@@ -2924,7 +2924,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(splitter)
 
         self.statusBar().showMessage(
-            tr("打开或拖入 SMP、RAW、JWGBT、DAT、QPS 或官方 Excel 导出文件；导入失败请发送失败文件至kuailelong101@163.com")
+            tr("打开或拖入 SMP、RAW、JWGBT、JWGBP、DAT、QPS 或官方 Excel 导出文件；导入失败请发送失败文件至kuailelong101@163.com")
         )
         self.privacy_button = QtWidgets.QToolButton(self)
         self.privacy_button.setText(tr("隐私设置"))
@@ -3010,10 +3010,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _load_file_with_telemetry(self, path: str):
         extension = Path(path).suffix.lower().lstrip(".")
         parsers = {"smp": "micromeritics", "raw": "jwgb", "dat": "bel", "qps": "quantachrome",
-                   "xls": "excel", "xlsx": "excel", "xlsm": "excel", "csv": "bel"}
+                   "xls": "excel", "xlsx": "excel", "xlsm": "excel", "csv": "bel", "jwgbp": "jwgb"}
         parser = parsers.get(extension, "unknown")
-        if extension not in parsers or extension == "csv":
-            # The statistics schema has no "csv" extension; the parser field still says BEL.
+        if extension not in parsers or extension in ("csv", "jwgbp"):
+            # The statistics schema has no "csv"/"jwgbp" extension; the parser field still names the family.
             extension = "other"
         started = time.monotonic()
         error_code = "none"
@@ -10998,8 +10998,8 @@ def status_text(status: str) -> str:
         "warning_reconstructed_negative_c": tr("重建值未核验，且 BET C<=0"),
         "warning_reconstructed_monolayer_outside_range": tr("重建值，尚未与本文件原厂结果核验；单层容量超出选区，需核对重建和选点"),
         "nonpositive_reconstructed_uptake": tr("选区包含非正重建吸附量，无法拟合"),
-        "native_auto_q_unsupported": tr("此 JWGBT 自动 Q 校准信息不足或不适用，无法计算 BET；请导入原厂导出的 Excel 或 RAW"),
-        "native_uptake_unavailable": tr("此 JWGBT 尚未解析出吸附量，无法计算 BET；请导入原厂导出的 Excel 或 RAW"),
+        "native_auto_q_unsupported": tr("此 JWGBT/JWGBP 自动 Q 校准信息不足或不适用，无法计算 BET；请导入原厂导出的 Excel 或 RAW"),
+        "native_uptake_unavailable": tr("此 JWGBT/JWGBP 尚未解析出吸附量，无法计算 BET；请导入原厂导出的 Excel 或 RAW"),
         "not_enough_points": tr("区间有效点不足"),
         "not_enough_valid_points": tr("区间有效数值不足"),
         "invalid_monolayer_capacity": tr("单层容量无效"),

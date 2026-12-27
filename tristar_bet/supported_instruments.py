@@ -54,6 +54,8 @@ SUPPORTED_INSTRUMENTS: tuple[SupportedInstrument, ...] = (
                         "RAW、XLSX", LEVEL_VERIFIED, ""),
     SupportedInstrument("精微高博 JWGB", "BK200C / Sync440A（XML）",
                         "JWGBT", LEVEL_PARTIAL, "吸附量为重建值，仅供参考"),
+    SupportedInstrument("精微高博 JWGB", "Micro300C / Micro200B（PAS 项目）",
+                        "JWGBP", LEVEL_PARTIAL, "吸附量为重建值；Micro300C 已与原厂导出逐点吻合，其他机型未核对"),
 )
 
 NOT_SUPPORTED_NOTE = (

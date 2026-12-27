@@ -175,6 +175,7 @@ tristar_bet/belmaster.py            MicrotracBEL BELSORP (BELMaster) DAT 解析
 tristar_bet/quantachrome.py         Quantachrome Autosorb iQ QPS 解析
 tristar_bet/jwgb_raw.py             精微高博 APAS 文本 RAW 解析
 tristar_bet/jwgb_native.py          精微高博 JWGBT XML 导入（BK200C 受限配置的重建吸附量）
+tristar_bet/jwgb_project.py         精微高博 JWGBP 项目文件导入（解码、压力记录、未经原厂验证的重建吸附量）
 tristar_bet/reference_thickness.py  参考厚度曲线与插值
 tristar_bet/analysis.py             BET、Langmuir、t-Plot、BJH 等分析计算
 tristar_bet/ui/main_window.py       中文图形界面主窗口
@@ -237,6 +238,10 @@ python scripts/upload_gitee_release.py --tag v1.0.12 --file ".\dist\BET-DragonSc
 ```
 
 当前更新检查默认使用 GitHub 仓库 `dragonMaLong/unified-bet-analysis` 和 Gitee 仓库 `dragonMalong/unified-bet-analysis`。如果以后迁移仓库，需要同步修改 `tristar_bet/update_checker.py` 中的 `DEFAULT_UPDATE_REPOSITORY`、`DEFAULT_GITEE_MANIFEST_URL` 和 `DEFAULT_GITHUB_MANIFEST_URL`。
+
+### JWGBP 初步支持
+
+PAS 保存的 `.jwgbp` 项目文件可以直接导入（明文 XML 和编码两种外层都支持）：软件读取压力、温度和氦气校准记录，按气量平衡重建吸附量，施加文件内的非理想系数，脱附支按原厂导出规则闭合。5 份 Micro300C（PAS 10.06.00.79 / 10.06.08.07，N₂ 77.35 K）项目与同次测试的原厂 Excel 导出逐点吻合（去掉重复转折行后 354/354，五位小数；数据来自 [Zenodo 10.5281/zenodo.17634315](https://doi.org/10.5281/zenodo.17634315)，CC BY 4.0）。其他机型或配置同样重建，但在提示中注明未核对。含未平衡记录或氦气校准与文件 Q 不一致的文件只导入压力记录。重建吸附量为零或负值时，导入提示会给出点数，相应区间不计算 BET；5 份 Micro200B 公开文件即属此类，样品信号低于仪器分辨。英文界面导出的 JWGB Excel（`Charge Name`、`Sample Weight` 等标签）也可导入。
 
 ### JWGBT 初步支持
 
