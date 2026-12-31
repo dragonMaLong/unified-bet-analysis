@@ -5,10 +5,13 @@ import re
 import warnings
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
+import functools
 from functools import cached_property
+import contextvars
 from pathlib import Path
 from typing import Any, Iterable
 
+from .i18n import tr
 from .models import (
     AdsorptiveProperties,
     FreeSpaceInfo,
@@ -77,10 +80,54 @@ def load_excel(path: str | Path) -> TriStarResult:
     return OfficialExcelParser().parse(path)
 
 
+CROSS_SECTION_ASSUMED_NOTE = ("工作簿没有给出 {0} 的分子截面积，BET 面积按氮气的 0.162 nm² 计算，仅供参考；"
+                              "同一实验的仪器原始文件若保存了截面积，结果会与此不同。")
+
+
+def _note_assumed_cross_section(result: TriStarResult) -> None:
+    """Say so when a non-nitrogen workbook gives no molecular cross-sectional area.
+
+    The BET area then uses the nitrogen value. The same CO2 run read from its SMP (0.142 nm2
+    stored there) and from its report workbook (no value) gave 304 and 346 m2/g without a word.
+    Nothing is guessed: the value the instrument used is not in the workbook.
+    """
+    gas = (result.run_conditions.adsorptive_short or "").strip()
+    properties = result.adsorptive_properties
+    if not gas or re.sub(r"[^A-Z0-9]", "", gas.upper()) in ("N2", "NITROGEN"):
+        return
+    if properties is not None and properties.molecular_cross_sectional_area_nm2:
+        return
+    options = result.method_options
+    options["molecular_cross_sectional_area_source"] = "assumed nitrogen 0.162 nm2 (not given in the workbook)"
+    options["import_notice"] = (str(options.get("import_notice") or "") + tr(CROSS_SECTION_ASSUMED_NOTE, gas)).strip()
+
+
+def _with_decimal_comma(parse):
+    """Run ``parse`` with the workbook's own decimal mark (see ``_DECIMAL_COMMA``).
+
+    A decorator rather than a second method, so that a failure is still reported from
+    ``excel_import:parse`` (the import-failure statistics group by that name).
+    """
+    @functools.wraps(parse)
+    def wrapper(self, path):
+        token = _DECIMAL_COMMA.set(None)
+        try:
+            result = parse(self, path)
+            if _DECIMAL_COMMA.get():
+                result.method_options["excel_number_format"] = "decimal comma (text values such as '86,886 K')"
+            _note_assumed_cross_section(result)
+            return result
+        finally:
+            _DECIMAL_COMMA.reset(token)
+    return wrapper
+
+
 class OfficialExcelParser:
+    @_with_decimal_comma
     def parse(self, path: str | Path) -> TriStarResult:
         file_path = Path(path)
         workbook = _read_workbook(file_path)
+        _DECIMAL_COMMA.set(_workbook_uses_decimal_comma(workbook))
         # BELSORP AdsDes reports and MAX G measurement records are recognised by their own structure
         # before the generic label scan, which would misread their label rows. The older "Isotherm"
         # sheet keeps its existing branch below.
@@ -697,15 +744,26 @@ class OfficialExcelParser:
             table_position = self._find_micromeritics_table(sheet)
             if table_position is None:
                 continue
-            header_row, rel_col = table_position
+            header_row, columns, pressure_to_mmhg, quantity_to_cm3 = table_position
+            saturation_to_mmhg = columns.get("saturation_factor", pressure_to_mmhg)
+            table_saturation = None
             raw_rows: list[dict[str, Any]] = []
             invalid_streak = 0
             for row_index in range(header_row + 1, sheet.nrows):
-                relative = _number(sheet.cell(row_index, rel_col))
-                absolute = _number(sheet.cell(row_index, rel_col + 1))
-                quantity = _number(sheet.cell(row_index, rel_col + 2))
-                elapsed_seconds = _elapsed_display_seconds(sheet.cell(row_index, rel_col + 3))
-                saturation = _number(sheet.cell(row_index, rel_col + 4))
+                relative = _number(sheet.cell(row_index, columns["relative"]))
+                absolute = _number(sheet.cell(row_index, columns["absolute"]))
+                quantity = _number(sheet.cell(row_index, columns["quantity"]))
+                elapsed_seconds = (
+                    _elapsed_display_seconds(sheet.cell(row_index, columns["elapsed"]), columns.get("elapsed_h_min", False))
+                    if "elapsed" in columns else None
+                )
+                saturation = _number(sheet.cell(row_index, columns["saturation"])) if "saturation" in columns else None
+                # Runs with one saturation pressure print it once, on a row of its own above the
+                # points; it applies to the points below until another value appears.
+                if saturation is not None:
+                    table_saturation = saturation
+                else:
+                    saturation = table_saturation
                 if relative is None or absolute is None or quantity is None:
                     if raw_rows:
                         invalid_streak += 1
@@ -716,10 +774,10 @@ class OfficialExcelParser:
                 raw_rows.append(
                     {
                         "relative": relative,
-                        "absolute": absolute,
-                        "quantity": quantity,
+                        "absolute": absolute * pressure_to_mmhg,
+                        "quantity": quantity * quantity_to_cm3,
                         "elapsed_seconds": elapsed_seconds,
-                        "saturation": saturation,
+                        "saturation": saturation * saturation_to_mmhg if saturation is not None else None,
                     }
                 )
             if not raw_rows:
@@ -746,18 +804,41 @@ class OfficialExcelParser:
         return None
 
     @staticmethod
-    def _find_micromeritics_table(sheet: SheetGrid) -> tuple[int, int] | None:
+    def _find_micromeritics_table(sheet: SheetGrid) -> tuple[int, dict[str, Any], float, float] | None:
+        """Header row, columns by title, and the factors to mmHg and cm3(STP)/g.
+
+        The columns are taken from their titles, not from fixed positions: reports insert
+        "Weight %" after the quantity, or an untitled column before it, and print pressures in
+        mmHg, kPa or mbar and quantities in cm3/g STP or mmol/g as chosen in the instrument
+        software. A table whose units are not recognised is not read (rather than read wrongly).
+        """
         for row_index in range(sheet.nrows):
             for column_index in range(sheet.ncols - 2):
-                current = _normalize_header(sheet.cell(row_index, column_index))
-                next_one = _normalize_header(sheet.cell(row_index, column_index + 1))
-                next_two = _normalize_header(sheet.cell(row_index, column_index + 2))
-                if (
-                    "relative pressure" in current
-                    and "absolute pressure" in next_one
-                    and "quantity adsorbed" in next_two
-                ):
-                    return row_index, column_index
+                if "relative pressure" not in _normalize_header(sheet.cell(row_index, column_index)):
+                    continue
+                if "absolute pressure" not in _normalize_header(sheet.cell(row_index, column_index + 1)):
+                    continue
+                columns: dict[str, Any] = {"relative": column_index, "absolute": column_index + 1}
+                pressure_to_mmhg = _pressure_unit_to_mmhg(sheet.cell(row_index, column_index + 1))
+                quantity_to_cm3 = None
+                for column in range(column_index + 2, min(sheet.ncols, column_index + 8)):
+                    cell = sheet.cell(row_index, column)
+                    header = _normalize_header(cell)
+                    if _text(cell).strip() == "|" or "relative pressure" in header:
+                        break
+                    if "quantity adsorbed" in header and "quantity" not in columns:
+                        columns["quantity"] = column
+                        quantity_to_cm3 = _quantity_unit_to_cm3_g(cell)
+                    elif "elapsed time" in header and "elapsed" not in columns:
+                        columns["elapsed"] = column
+                        columns["elapsed_h_min"] = "h:min" in header
+                    elif "saturation pressure" in header and "saturation" not in columns:
+                        factor = _pressure_unit_to_mmhg(cell)
+                        if factor is not None:
+                            columns["saturation"] = column
+                            columns["saturation_factor"] = factor
+                if "quantity" in columns and pressure_to_mmhg is not None and quantity_to_cm3 is not None:
+                    return row_index, columns, pressure_to_mmhg, quantity_to_cm3
         return None
 
     @staticmethod
@@ -1142,9 +1223,12 @@ def _read_xlsx(path: Path) -> ExcelWorkbook:
     sheets = []
     try:
         for worksheet in book.worksheets:
-            rows = []
-            for row in worksheet.iter_rows(values_only=True):
-                rows.append(list(row))
+            rows = [list(row) for row in worksheet.iter_rows(values_only=True)]
+            if len(rows) <= 1 and max((len(row) for row in rows), default=0) <= 1:
+                # Some writers declare <dimension ref="A1"/> for a full sheet; the read-only
+                # reader then stops at A1. Ignore the declared size and read the rows themselves.
+                worksheet.reset_dimensions()
+                rows = [list(row) for row in worksheet.iter_rows(values_only=True)]
             sheets.append(SheetGrid(name=worksheet.title, values=rows))
     finally:
         # A read-only workbook keeps the file open until closed (Windows then
@@ -2617,13 +2701,93 @@ def _text(value: Any) -> str:
     return _as_clean_string(value)
 
 
+# Reports written on a system with a decimal comma keep their tables numeric but print the
+# header values as text ("86,886 K", "0,0908 g", "1.589,6174 m²/g"). Read with the usual rule
+# those became 86886 K, 90 g and 1.589 m²/g. The convention is decided once per workbook from
+# its own text values and applies to text only; numeric cells are never touched.
+_DECIMAL_COMMA: contextvars.ContextVar[bool | None] = contextvars.ContextVar("excel_decimal_comma", default=False)
+_VALUE_WITH_UNIT = re.compile(r"^\s*[-+]?(\d[\d.,]*\d|\d)(?:[Ee][-+]?\d+)?(?:\s*[^\d\s][^\d]*)?$")
+
+
+def _decimal_mark_evidence(text: str) -> str:
+    """'comma', 'dot' or '' for one text cell that is a single number with an optional unit."""
+    match = _VALUE_WITH_UNIT.match(text)
+    if not match:
+        return ""
+    token = match.group(1)
+    commas, dots = token.count(","), token.count(".")
+    if commas and dots:
+        return "comma" if token.rfind(",") > token.rfind(".") else "dot"
+    if not commas and not dots:
+        return ""
+    mark = "," if commas else "."
+    whole, _, fraction = token.rpartition(mark)
+    if commas + dots > 1:
+        return ""  # 1,234,567 or 11.07.2022: grouping or a date, no decimal mark to learn from
+    # One mark followed by exactly three digits can be either (298,000 K; 1,234 g). A leading
+    # zero settles it (0,908).
+    if len(fraction) == 3 and whole.lstrip("0"):
+        return ""
+    return "comma" if commas else "dot"
+
+
+def _workbook_uses_decimal_comma(workbook: "ExcelWorkbook") -> bool:
+    comma = dot = 0
+    for sheet in workbook.sheets:
+        for row in sheet.values[:400]:
+            for cell in row:
+                if isinstance(cell, str) and len(cell) <= 60:
+                    evidence = _decimal_mark_evidence(cell)
+                    comma += evidence == "comma"
+                    dot += evidence == "dot"
+    return comma >= 2 and dot == 0
+
+
+def _localized(text: str) -> str:
+    """Text of a decimal-comma workbook rewritten with a decimal point."""
+    if not _DECIMAL_COMMA.get():
+        return text
+    text = re.sub(r"(?<=\d)\.(?=\d{3}(?!\d))", "", text)
+    return re.sub(r"(?<=\d),(?=\d)", ".", text)
+
+
+_PRESSURE_UNITS_TO_MMHG = {
+    "mmhg": 1.0, "torr": 1.0, "kpa": KPA_TO_MMHG, "mbar": 760.0 / 1013.25, "hpa": 760.0 / 1013.25,
+    "bar": 760.0 / 1.01325, "pa": KPA_TO_MMHG / 1000.0, "atm": 760.0, "psia": 760.0 / 14.6959488,
+}
+
+
+def _header_unit(value: Any) -> str | None:
+    """Unit printed in the last parentheses of a column title, lower case; '' when there is none."""
+    units = re.findall(r"\(([^()]*)\)", _as_clean_string(value))
+    return units[-1].strip().lower().replace(" ", "") if units else ""
+
+
+def _pressure_unit_to_mmhg(value: Any) -> float | None:
+    unit = _header_unit(value)
+    if unit == "":
+        return 1.0      # older exports without a unit are in mmHg
+    return _PRESSURE_UNITS_TO_MMHG.get(unit)
+
+
+def _quantity_unit_to_cm3_g(value: Any) -> float | None:
+    unit = _header_unit(value).replace("³", "3").replace("stp", "").replace("@", "").strip()
+    if unit in ("", "cm3/g", "cc/g", "ml/g"):
+        return 1.0
+    if unit == "mmol/g":
+        return CM3_STP_PER_MMOL
+    if unit == "mol/kg":
+        return CM3_STP_PER_MMOL
+    return None
+
+
 def _number(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
         number = float(value)
         return number if math.isfinite(number) else None
-    text = _as_clean_string(value)
+    text = _localized(_as_clean_string(value))
     if not text:
         return None
     match = re.search(r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?", text)
@@ -2637,7 +2801,7 @@ def _number(value: Any) -> float | None:
 
 
 def _numbers_from_text(value: Any) -> list[float]:
-    text = _as_clean_string(value)
+    text = _localized(_as_clean_string(value))
     if not text:
         return []
     numbers: list[float] = []
@@ -2652,7 +2816,7 @@ def _numbers_from_text(value: Any) -> list[float]:
 
 
 def _range_from_text(value: Any) -> tuple[float, float] | None:
-    text = _as_clean_string(value)
+    text = _localized(_as_clean_string(value))
     if not text:
         return None
     numbers = re.findall(r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?", text)
@@ -2706,7 +2870,9 @@ def _temperature_k(value: Any) -> float | None:
     return number
 
 
-def _elapsed_display_seconds(value: Any) -> int | None:
+def _elapsed_display_seconds(value: Any, hours_minutes: bool = False) -> int | None:
+    """Seconds of "mm:ss" or "h:mm:ss"; with ``hours_minutes`` a two-part value is "h:min"
+    (the unit printed in the column title, e.g. "Elapsed Time (h:min)": 02:27 is 8820 s)."""
     text = _as_clean_string(value)
     match = re.match(r"^\s*(\d+):([0-5]\d)(?::([0-5]\d))?\s*$", text)
     if not match:
@@ -2715,7 +2881,7 @@ def _elapsed_display_seconds(value: Any) -> int | None:
     second = int(match.group(2))
     third = int(match.group(3) or 0)
     if match.group(3) is None:
-        return first * 60 + second
+        return (first * 60 + second) * (60 if hours_minutes else 1)
     return first * 3600 + second * 60 + third
 
 

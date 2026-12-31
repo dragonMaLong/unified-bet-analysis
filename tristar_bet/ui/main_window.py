@@ -11000,6 +11000,7 @@ def status_text(status: str) -> str:
         "nonpositive_reconstructed_uptake": tr("选区包含非正重建吸附量，无法拟合"),
         "native_auto_q_unsupported": tr("此 JWGBT/JWGBP 自动 Q 校准信息不足或不适用，无法计算 BET；请导入原厂导出的 Excel 或 RAW"),
         "native_uptake_unavailable": tr("此 JWGBT/JWGBP 尚未解析出吸附量，无法计算 BET；请导入原厂导出的 Excel 或 RAW"),
+        "nominal_saturation_pressure": tr("文件的相对压力以 760 mmHg 占位值为基准，不是真实 p/p₀，该方法不适用"),
         "not_enough_points": tr("区间有效点不足"),
         "not_enough_valid_points": tr("区间有效数值不足"),
         "invalid_monolayer_capacity": tr("单层容量无效"),
@@ -11478,6 +11479,9 @@ def run(argv: list[str] | None = None) -> int:
         app.setWindowIcon(QtGui.QIcon(str(APP_ICON_PATH)))
     app.setFont(QtGui.QFont("Microsoft YaHei UI", 9))
     window = MainWindow()
+    # Destroy the top-level widgets while the Qt event loop is still available.
+    # Leaving them to QApplication teardown can crash on Windows after a quick close.
+    window.setAttribute(QtCore.Qt.WA_DeleteOnClose)
     window.show()
     exec_func = getattr(app, "exec", app.exec_)
     return exec_func()

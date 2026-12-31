@@ -787,5 +787,9 @@
  "本文件的机型或测试配置不在已核对范围内，数值仅供参考。": " The instrument model or test configuration of this file is outside the checked range; the values are for reference only.",
  "脱附支未按原厂规则闭合（{0}），显示的是未修正的累计气量。": " The desorption branch was not closed by the vendor rule ({0}); the uncorrected cumulative gas quantity is shown.",
  "吸附量为重建值；Micro300C 已与原厂导出逐点吻合，其他机型未核对": "Uptake is reconstructed; Micro300C matches vendor exports point by point, other models unchecked",
- "Micro300C / Micro200B（PAS 项目）": "Micro300C / Micro200B (PAS project)"
+ "Micro300C / Micro200B（PAS 项目）": "Micro300C / Micro200B (PAS project)",
+ "文件保存的 BET 区间 {0}–{1} 内只有 {2} 个吸附点，不足以拟合，已改用自动选区。": " The BET range saved in the file ({0}–{1}) holds only {2} adsorption points, too few for a fit; the automatic selection is used instead.",
+ "该文件在 {0} K 下没有实测饱和压力，保存的 p₀ 是 760 mmHg 占位值；相对压力列实为“绝对压力 ÷ 760 mmHg”，按文件原值导入（与 ASiQwin 打开该文件一致），未换算成真实 p/p₀。BET 等依赖 p/p₀ 的计算不适用。": "This file has no measured saturation pressure at {0} K: the stored p₀ is a 760 mmHg placeholder, so the relative-pressure column is absolute pressure ÷ 760 mmHg. Values are imported as stored (as ASiQwin shows them) and not converted to a true p/p₀. BET and other p/p₀-based calculations do not apply.",
+ "工作簿没有给出 {0} 的分子截面积，BET 面积按氮气的 0.162 nm² 计算，仅供参考；同一实验的仪器原始文件若保存了截面积，结果会与此不同。": "The workbook gives no molecular cross-sectional area for {0}; the BET area uses the nitrogen value of 0.162 nm² and is for reference only. The instrument file of the same run may store its own value and give a different result.",
+ "文件的相对压力以 760 mmHg 占位值为基准，不是真实 p/p₀，该方法不适用": "The relative pressure of this file is based on a 760 mmHg placeholder, not a true p/p₀; this method does not apply"
 }

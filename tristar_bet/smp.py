@@ -180,6 +180,18 @@ class TriStarSmpParser:
             isotherm = list(flex.get("isotherm", []))
             if isotherm:
                 sample, free_space = flex["sample"], flex["free_space"]
+                temperature = flex["options"].get("flex_analysis_temperature_K")
+                # The generic subset-302 fields are empty in some layouts and stale in others
+                # (CO2 runs at 273-323 K showed "N2, 77.35 K"). The quantities above were
+                # computed with the adsorptive record and this temperature, so show those.
+                if adsorptive_properties is not None and adsorptive_properties.mnemonic:
+                    stale = run_conditions.adsorptive_short != adsorptive_properties.mnemonic
+                    run_conditions = replace(
+                        run_conditions, adsorptive_short=adsorptive_properties.mnemonic,
+                        adsorptive_name=(adsorptive_properties.adsorptive if stale or not run_conditions.adsorptive_name
+                                         else run_conditions.adsorptive_name))
+                if temperature is not None:
+                    run_conditions = replace(run_conditions, bath_temperature_K=float(temperature))
                 if flex.get("density_conversion_factor") and adsorptive_properties is not None:
                     adsorptive_properties = replace(
                         adsorptive_properties, density_conversion_factor=flex["density_conversion_factor"])
@@ -242,14 +254,24 @@ class TriStarSmpParser:
             row_frame_family = self._row_frame_family(blocks.get(303, b""))
             if row_frame_family:
                 frame_sample = self._with_row_frame_sample_mass(sample, blocks.get(301, b""))
+                frame_run = run_conditions
+                if row_frame_family == "TriStar II Plus" and adsorptive_properties is not None:
+                    # The analysis temperature the report prints (77.3 K) is the one next to the
+                    # adsorptive mnemonic; the generic field holds a table entry (77.35 K).
+                    analysis_temperature = self._asap_row_frame_bath_temperature(
+                        blocks.get(302, b""), blocks.get(303, b""), self._payload_size(subsets, 303),
+                        adsorptive_properties.mnemonic,
+                    )
+                    if analysis_temperature is not None and 50.0 < analysis_temperature < 150.0:
+                        frame_run = replace(run_conditions, bath_temperature_K=analysis_temperature)
                 frame_free_space = self._parse_row_frame_free_space(
-                    blocks.get(303, b""), row_frame_family, run_conditions, adsorptive_properties,
+                    blocks.get(303, b""), row_frame_family, frame_run, adsorptive_properties,
                 )
                 real_gas = None
                 # Temperature location and the model are verified on ASAP 2020 Plus
                 # files only (TriStar 302 has another layout).
                 if (
-                    row_frame_family == "ASAP 2020 Plus"
+                    row_frame_family in ("ASAP 2020 Plus", "ASAP 2010")
                     and "real_gas_eos" in frame_free_space.vfree_factor_source
                     and adsorptive_properties is not None
                 ):
@@ -274,12 +296,13 @@ class TriStarSmpParser:
                         )
                 isotherm = self._parse_row_frame_isotherm(
                     blocks.get(303, b""), self._payload_size(subsets, 303), frame_sample, frame_free_space, real_gas,
+                    elapsed_minutes=row_frame_family == "ASAP 2010",
                 )
                 # Without a usable free space or sample mass the frames give only
                 # dosed gas; do not present that as an adsorption isotherm.
                 if isotherm and all(point.quantity_adsorbed_cm3_g_stp is not None for point in isotherm):
-                    sample, free_space = frame_sample, frame_free_space
-                    if row_frame_family == "ASAP 2020 Plus":
+                    sample, free_space, run_conditions = frame_sample, frame_free_space, frame_run
+                    if row_frame_family in ("ASAP 2020 Plus", "ASAP 2010"):
                         # Some ASAP row-frame layouts put unrelated bytes at the
                         # generic subset-302 bath-temperature offset. Do not
                         # display those bytes as a temperature; None preserves
@@ -1610,6 +1633,16 @@ class TriStarSmpParser:
             return "TriStar II 3020"
         if software == "ASAP 2020 Plus":
             return "ASAP 2020 Plus"
+        # ASAP 2010 data converted by MicroActive ("Original instrument type: 2000"): the same
+        # frames, tube record and free-space relation as the ASAP 2020 Plus files. Eight files
+        # compared with MicroActive 7.00 exports point by point.
+        if re.fullmatch(r"ASAP 2010 V5\.\d\d", software):
+            return "ASAP 2010"
+        # TriStar II Plus 3.03 writes the same frames (66 bytes) and tube record; its report
+        # quantities follow the TriStar II 3020 free-space relation exactly (four files, 312
+        # points: residual below 4e-6 cm3 STP).
+        if re.fullmatch(r"TriStar II Plus Version 3\.\d\d", software):
+            return "TriStar II Plus"
         return ""
 
     def _scan_row_frames(self, block: bytes, payload_size: int) -> list[tuple[int, float, float, float]]:
@@ -1636,12 +1669,26 @@ class TriStarSmpParser:
         run: list[tuple[int, float, float, float]] = []
         for frame in frames:
             stride = strides[frame[0]]
-            if run and (strides[run[-1][0]] != stride or frame[0] - run[-1][0] != stride):
+            if run and (strides[run[-1][0]] != stride or frame[0] - run[-1][0] != stride + self._row_frame_tag_bytes(
+                    block, run[-1][0], stride)):
                 run = []
             run.append(frame)
             if len(run) > len(best):
                 best = list(run)
         return best if len(best) >= 3 else []
+
+    @staticmethod
+    def _row_frame_tag_bytes(block: bytes, rel: int, stride: int) -> int:
+        """Extra bytes of a 58-byte frame that carries point tags.
+
+        After the three doubles: u16 elapsed minutes, u16 tag count, then the tags
+        (u16 each), which lengthen that frame (an ASAP 2010 file has four desorption
+        points with one tag: 60 bytes to the next frame; MicroActive lists them all).
+        """
+        if stride != 58:
+            return 0
+        count = _read_uint16(block, rel + 26)
+        return 2 * count if count is not None and 0 < count <= 20 else 0
 
     @staticmethod
     def _row_frame_analysis_temperature(run_block: bytes) -> float | None:
@@ -1859,8 +1906,13 @@ class TriStarSmpParser:
         sample: SampleInfo,
         free_space: FreeSpaceInfo,
         real_gas: tuple[str, float, float] | None = None,
+        elapsed_minutes: bool = False,
     ) -> list[IsothermPoint]:
-        """real_gas: (adsorptive, analysis temperature K, density conversion factor)."""
+        """real_gas: (adsorptive, analysis temperature K, density conversion factor).
+
+        elapsed_minutes: read the u16 after the doubles as the run time in minutes
+        (equal to MicroActive's "Run Time (min)" on every point of eight ASAP 2010 files).
+        """
         rows = self._scan_row_frames(block, payload_size)
         if not rows:
             return []
@@ -1890,9 +1942,10 @@ class TriStarSmpParser:
                     relative_pressure=relative,
                     raw_internal_cm3_stp=dosed,
                     saturation_pressure_mmHg=absolute / relative,
-                    # The u32 after the doubles rises like an elapsed time, but
-                    # its unit is not confirmed for these versions.
-                    elapsed_seconds=None,
+                    # The value after the doubles rises like an elapsed time; its unit is
+                    # confirmed only where elapsed_minutes is set.
+                    elapsed_seconds=(60 * minutes if elapsed_minutes and (minutes := _read_uint16(block, rel + 24)) is not None
+                                     else None),
                     quantity_adsorbed_cm3_g_stp=quantity,
                     quantity_adsorbed_mmol_g=quantity / CM3_STP_PER_MMOL if quantity is not None else None,
                 )
@@ -1952,7 +2005,7 @@ class TriStarSmpParser:
         # P/P0 (Activated Carbon), 0.05 % in BET.
         if nonideality == 0.0:
             mode += "_real_gas_eos_approximated"
-        if family == "TriStar II 3020":
+        if family in ("TriStar II 3020", "TriStar II Plus"):
             ambient = _read_double(block, tube - 57)
             if ambient is None or not 250.0 <= ambient <= 330.0:
                 ambient = ASSUMED_AMBIENT_TEMPERATURE_K
@@ -1963,12 +2016,12 @@ class TriStarSmpParser:
             # path; the correction takes the place of its stem term.
             vfree = VFREE_INTERCEPT + VFREE_COLD_COEFF * cold + VFREE_WARM_COEFF * warm + VFREE_STEM_COEFF * correction
             vbath = (cold - warm) / (1.0 - bath / ambient)
-            source = f"tristar_3020_v1_row_frame_{mode}_free_space"
+            source = f"{'tristar_ii_plus' if family == 'TriStar II Plus' else 'tristar_3020_v1'}_row_frame_{mode}_free_space"
         else:
             ambient = ASSUMED_AMBIENT_TEMPERATURE_K
             vfree = ASAP_2020_PLUS_VFREE_COLD_COEFF * cold + ASAP_2020_PLUS_VFREE_WARM_COEFF * warm
             vbath = ASAP_2020_PLUS_VBATH_DIFF_COEFF * (cold - warm)
-            source = f"asap_2020_plus_row_frame_{mode}_free_space"
+            source = f"{'asap_2010' if family == 'ASAP 2010' else 'asap_2020_plus'}_row_frame_{mode}_free_space"
         return FreeSpaceInfo(
             analysis_entered_cm3=cold,
             ambient_entered_cm3=warm,
@@ -2013,7 +2066,10 @@ class TriStarSmpParser:
     _FLEX_FRAME_STRIDES = {4: 58, 5: 66}
 
     def _is_3flex_raw(self, block: bytes) -> bool:
-        return len(block) > 18 and block[18] in (12, 13) and any(
+        # Record version 14 (3Flex V5.01, three files) is version 13 with two more strings before
+        # the point frames and 8 bytes after the tube record; every field read here is located
+        # from the frames or from "Sample Tube", so the same reader applies.
+        return len(block) > 18 and block[18] in (12, 13, 14) and any(
             item.text == "3Flex" or item.text.startswith("3Flex Version ")
             for item in self._read_mic_strings(block))
 
@@ -2081,12 +2137,16 @@ class TriStarSmpParser:
             return entered, "entered"
         # Derived from P0: saturation temperature of the mean measured P0.
         # Normally the logged P0 of the P0 tube; when the P0 field after the
-        # frames is not the default 760 (one example, "12 mm Tube N2"),
-        # MicroActive used the mean of the point P0 values instead.
+        # frames holds a pressure other than the default 760 (one example,
+        # "12 mm Tube N2", 744.89), MicroActive used the mean of the point P0
+        # values instead. A field of 0 (3Flex V4/V5 files) is no pressure: four
+        # such files give MicroActive's temperature to 0.001 K from the logged
+        # mean (77.317, 77.534, 77.291, 77.071 K), while the point mean is pulled
+        # up by the transpiration-corrected low-pressure points (77.90 K).
         frames_end = frames[-1][0] + 52 + (self._flex_frame_stride(frames) - 58)
         logged = self._flex_p0_log(block, frames_end, tube)
         p0_field = _read_double(block, frames_end + 48)
-        if logged and (p0_field is None or abs(p0_field - 760.0) < 1e-9):
+        if logged and (p0_field is None or p0_field <= 0.0 or abs(p0_field - 760.0) < 1e-9):
             p0, source = sum(logged) / len(logged), "mean logged P0"
         elif logged:
             p0, source = sum(a / r for _, a, r, _ in frames) / len(frames), "mean point P0"
@@ -2156,7 +2216,10 @@ class TriStarSmpParser:
             warm = empty_warm - volume * 273.15 / ambient
         else:
             cold, warm = _read_double(block, tube - 24), _read_double(block, tube - 16)
-        if cold is None or warm is None or not 0.0 < warm <= cold < 300.0:
+        # The analysis ("cold") free space is larger than the ambient one only while the bath is
+        # colder than the room: CO2 runs at 298 and 323 K store 16.32 / 16.24 and 15.43 / 15.99.
+        if (cold is None or warm is None or not (0.0 < warm < 300.0 and 0.0 < cold < 300.0)
+                or (warm > cold and temperature < 200.0)):
             return {"reason": tr("3Flex 文件的自由空间数值无效")}
         if real_gas_compressibility(adsorptive, 1.0, temperature) is None:
             return {"reason": tr('暂不支持 {0} 的真实气体状态方程，暂不计算吸附量', adsorptive or tr('该吸附质'))}

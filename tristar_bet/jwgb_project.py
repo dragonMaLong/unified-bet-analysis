@@ -81,6 +81,7 @@ PROJECT_NOTE = ("重建吸附量：按文件内氦气校准和压力/温度记�
                 "逐点吻合（359/359，五位小数），但未与本文件的原厂结果核验。")
 PROJECT_UNTESTED_NOTE = "本文件的机型或测试配置不在已核对范围内，数值仅供参考。"
 PROJECT_OPEN_LOOP_NOTE = "脱附支未按原厂规则闭合（{0}），显示的是未修正的累计气量。"
+PROJECT_BET_RANGE_NOTE = "文件保存的 BET 区间 {0}–{1} 内只有 {2} 个吸附点，不足以拟合，已改用自动选区。"
 PROJECT_LOW_SIGNAL_NOTE = "重建吸附量有 {0} 个点为零或负值，样品信号低于仪器分辨，相应区间不能用于比表面积计算。"
 PROJECT_PRESSURE_ONLY_NOTE = ("仅导入原始压力记录；吸附量尚未还原，暂不能计算比表面积和孔径。"
                               "请使用原厂导出的等温线 Excel 或 RAW 进行定量分析。")
@@ -222,7 +223,16 @@ def _project_reconstruction(root, records, points, sources, mass):
     except ValueError:
         low = high = 0.0
     if 0 < low < high < 1:
-        metadata.update(use_stored_fit_ranges=True, stored_bet_pressure_min=low, stored_bet_pressure_max=high)
+        metadata.update(stored_bet_pressure_min=low, stored_bet_pressure_max=high)
+        inside = sum(1 for point in rebuilt if point.phase == "adsorption" and low <= point.relative_pressure <= high)
+        if inside >= 3:
+            metadata["use_stored_fit_ranges"] = True
+        else:
+            # The range saved in a project is the method setting, not always what the report used
+            # (two of the five Micro300C workbooks fit other points). With fewer than three points
+            # inside it no line can be checked, so the automatic selection is used and said so.
+            metadata["jwgb_stored_bet_range_unused_points"] = inside
+            metadata["import_notice"] += tr(PROJECT_BET_RANGE_NOTE, f"{low:g}", f"{high:g}", inside)
     return rebuilt, metadata
 
 

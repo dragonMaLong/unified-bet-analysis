@@ -28,6 +28,13 @@ class JwgbRawParser:
         r"\s+([+\-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+\-]?\d+)?)"
         r"(?:\s+([A-Za-z]+))?\s*$"
     )
+    # Quantachrome Autosorb RAW: P/Po, volume, P/Po tolerance, equilibration time, branch (A, D; the turning point is "A D")
+    # and optional point tags (T L R ...).
+    _AUTOSORB_POINT_RE = re.compile(
+        r"^\s*([+\-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+\-]?\d+)?)"
+        r"\s+([+\-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+\-]?\d+)?)"
+        r"\s+\d+\s+\d+\s+([ADad])(?:\s*[A-Za-z])*\s*$"
+    )
 
     def parse(self, path: str | Path) -> TriStarResult:
         file_path = Path(path)
@@ -46,13 +53,20 @@ class JwgbRawParser:
         if len(rows) < 3:
             raise JwgbRawParseError(f"No isotherm points found in {file_path}")
 
-        points = self._build_isotherm(rows, sample_mass)
+        autosorb = any(self._is_autosorb_table_header(line) for line in lines)
+        saturation = self._number(labels.get("LAST PO")) if autosorb else None
+        if saturation is None or not 1.0 < saturation < 2000.0:
+            saturation = DEFAULT_SATURATION_PRESSURE_MMHG
+        points = self._build_isotherm(rows, sample_mass, saturation)
         gas_text = labels.get("GASTYPE", "")
         gas_assumed = not gas_text.strip()
         if gas_assumed:
             # The short export has no GASTYPE line; these instruments measure nitrogen at 77 K by default.
             gas_text = "Nitrogen"
         adsorptive_short, adsorptive_name, bath_temperature = self._gas_properties(gas_text)
+        stored_bath = self._number(labels.get("BATH TEMPERATURE")) if autosorb else None
+        if stored_bath is not None and 4.0 < stored_bath < 500.0:
+            bath_temperature = stored_bath
         sample_name = labels.get("SAMPLE ID", "").strip() or file_path.stem
         operator = labels.get("OPERATOR", "").strip()
         run_date = labels.get("DATE", "").strip() or labels.get("ENDRUN", "").strip()
@@ -92,7 +106,7 @@ class JwgbRawParser:
             ambient_free_space_entered_cm3=None,
             analysis_free_space_entered_cm3=None,
             desorption_test_time_s=None,
-            po_reference_mmHg=DEFAULT_SATURATION_PRESSURE_MMHG,
+            po_reference_mmHg=saturation,
             bath_temperature_K=bath_temperature,
             adsorptive_short=adsorptive_short,
             adsorptive_name=adsorptive_name,
@@ -115,6 +129,24 @@ class JwgbRawParser:
             "sample_saved_raw": modified_raw,
             "sample_saved_time_source": "file last modified time",
         }
+        if autosorb:
+            # The same text layout as the JWGB export, written by Quantachrome Autosorb software.
+            # No vendor report was available for these files: quantity = volume / sample weight
+            # as in the validated JWGB export.
+            method_options.update(
+                {
+                    "instrument_manufacturer": "Quantachrome",
+                    "instrument_model": "Quantachrome Autosorb (RAW)",
+                    "instrument_software": "Quantachrome Autosorb RAW export",
+                    "format_family": "Quantachrome Autosorb text RAW",
+                    "jwgb_raw_absolute_pressure_source": (
+                        "relative_pressure_times_last_po" if saturation != DEFAULT_SATURATION_PRESSURE_MMHG
+                        else "relative_pressure_times_assumed_760_mmHg"
+                    ),
+                    "quantity_validation": "not compared with a vendor report",
+                    "test_time_source": "RAW DATE",
+                }
+            )
         if gas_assumed:
             method_options["jwgb_raw_adsorptive_source"] = "assumed nitrogen at 77.35 K (no GASTYPE line in the file)"
         bet_point_ids = [index for index, (_relative, _volume, code) in enumerate(rows, start=1) if code == "MAP"]
@@ -188,7 +220,16 @@ class JwgbRawParser:
 
     @staticmethod
     def _is_table_header(line: str) -> bool:
-        return re.fullmatch(r"P/PO\s+VOLUME\s*\(CC\)", line.strip(), re.IGNORECASE) is not None
+        return (
+            re.fullmatch(r"P/PO\s+VOLUME\s*\(CC\)", line.strip(), re.IGNORECASE) is not None
+            or JwgbRawParser._is_autosorb_table_header(line)
+        )
+
+    @staticmethod
+    def _is_autosorb_table_header(line: str) -> bool:
+        return re.fullmatch(
+            r"P/PO\s+VOLUME\s*\(CC\)\s+P/PO\s+TOLERANCE\s+EQUILIBRATION\s+TIME", line.strip(), re.IGNORECASE,
+        ) is not None
 
     @staticmethod
     def _labels(lines: list[str]) -> dict[str, str]:
@@ -201,6 +242,8 @@ class JwgbRawParser:
             "ENDRUN": re.compile(r"^ENDRUN\s*:\s*(.*)$", re.IGNORECASE),
             "DATE": re.compile(r"^DATE\s*:\s*(.*)$", re.IGNORECASE),
             "OPERATOR": re.compile(r"^OPERATOR\s*:\s*(.*)$", re.IGNORECASE),
+            "BATH TEMPERATURE": re.compile(r"^BATH\s+TEMPERATURE\s*:\s*([^\s]+)", re.IGNORECASE),
+            "LAST PO": re.compile(r"^LAST\s+PO\s*:\s*([^\s]+)", re.IGNORECASE),
         }
         for line in lines:
             stripped = line.strip()
@@ -220,7 +263,7 @@ class JwgbRawParser:
                 continue
             if not in_table:
                 continue
-            match = self._POINT_RE.match(line)
+            match = self._POINT_RE.match(line) or self._AUTOSORB_POINT_RE.match(line)
             if not match:
                 if rows and line.strip():
                     break
@@ -235,7 +278,9 @@ class JwgbRawParser:
         return rows
 
     @staticmethod
-    def _build_isotherm(rows: list[tuple[float, float, str]], sample_mass: float) -> list[IsothermPoint]:
+    def _build_isotherm(
+        rows: list[tuple[float, float, str]], sample_mass: float, saturation: float = DEFAULT_SATURATION_PRESSURE_MMHG,
+    ) -> list[IsothermPoint]:
         peak_index = max(range(len(rows)), key=lambda index: rows[index][0])
         points: list[IsothermPoint] = []
         for index, (relative, raw_volume, code) in enumerate(rows, start=1):
@@ -251,10 +296,10 @@ class JwgbRawParser:
                     index=index,
                     phase=phase,
                     record_rel_offset=0,
-                    absolute_pressure_mmHg=relative * DEFAULT_SATURATION_PRESSURE_MMHG,
+                    absolute_pressure_mmHg=relative * saturation,
                     relative_pressure=relative,
                     raw_internal_cm3_stp=raw_volume,
-                    saturation_pressure_mmHg=DEFAULT_SATURATION_PRESSURE_MMHG,
+                    saturation_pressure_mmHg=saturation,
                     elapsed_seconds=None,
                     quantity_adsorbed_cm3_g_stp=quantity,
                     quantity_adsorbed_mmol_g=quantity / CM3_STP_PER_MMOL,

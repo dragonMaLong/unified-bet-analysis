@@ -14,8 +14,9 @@ import struct
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
+from .i18n import tr
 from .models import (
     AdsorptiveProperties,
     FreeSpaceInfo,
@@ -96,6 +97,13 @@ class _QbinDocument:
         return self.groups.get(name, [])
 
 
+# Below this bath temperature a constant 760 mmHg can be a real, entered saturation pressure
+# (nitrogen at 77 K, argon at 87 K); the non-condensing examples are at 273 K and above.
+NOMINAL_P0_MIN_TEMPERATURE_K = 150.0
+NOMINAL_P0_NOTE = ("该文件在 {0} K 下没有实测饱和压力，保存的 p₀ 是 760 mmHg 占位值；相对压力列实为“绝对压力 ÷ 760 mmHg”，"
+                   "按文件原值导入（与 ASiQwin 打开该文件一致），未换算成真实 p/p₀。BET 等依赖 p/p₀ 的计算不适用。")
+
+
 class QuantachromeQpsParser:
     def parse(
         self,
@@ -150,6 +158,7 @@ class QuantachromeQpsParser:
         )
         method_options.update(corrections)
         method_options.update(self._reduction_options(doc, adsorbate, isotherm, tags))
+        method_options.update(self._pressure_basis_options(doc, run_conditions, isotherm))
 
         return TriStarResult(
             header=header,
@@ -166,6 +175,30 @@ class QuantachromeQpsParser:
             method_options=method_options,
             raw_strings={},
         )
+
+    def _pressure_basis_options(self, doc: _QbinDocument, run_conditions: RunConditions,
+                                isotherm: Sequence[IsothermPoint]) -> dict[str, Any]:
+        """Say when the stored "P/P0" is pressure over a 760 mmHg placeholder.
+
+        Runs far above the boiling point (CO2 at 273 or 298 K, N2 at 298 K) have no
+        measurable saturation pressure: the file keeps 760.0 mmHg for every point
+        (NOVA and Autosorb iQ examples), so column 0 is absolute pressure / 760 mmHg.
+        ASiQwin shows the same numbers. Reports made later by the vendor's newer
+        software divide by a saturation pressure chosen there (seven NOVA CO2 pairs:
+        every pressure ratio is 24600/760), which the .qps does not contain. The
+        values are therefore kept as stored and labelled; nothing is rescaled.
+        """
+        reduction = doc.group("DRedParams")
+        if reduction.get("overridePo") and (self._float_value(reduction, "PoOverride") or 0.0) > 0.0:
+            return {}
+        temperature = run_conditions.bath_temperature_K
+        saturation = {point.saturation_pressure_mmHg for point in isotherm}
+        if saturation != {760.0} or temperature is None or temperature < NOMINAL_P0_MIN_TEMPERATURE_K:
+            return {}
+        return {
+            "relative_pressure_basis": "absolute_pressure_over_nominal_760_mmHg",
+            "import_notice": tr(NOMINAL_P0_NOTE, f"{temperature:g}"),
+        }
 
     # -- QBIN decoding -----------------------------------------------------
 

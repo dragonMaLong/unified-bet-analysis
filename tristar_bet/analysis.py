@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import functools
+import inspect
 import math
 from typing import Sequence
 
@@ -285,6 +287,40 @@ class DftPoreDistributionResult:
         return self.status == "ok"
 
 
+NOMINAL_P0_STATUS = "nominal_saturation_pressure"
+
+
+def has_nominal_relative_pressure(result: TriStarResult) -> bool:
+    """True when the file's "P/P0" is pressure over a placeholder (see quantachrome.py).
+
+    Decided by the importer from the file's own records, never from the number 760 alone:
+    a cryogenic nitrogen run with P0 = 760 mmHg, or a run with an entered P0, is not marked.
+    """
+    options = getattr(result, "method_options", None) or {}
+    return options.get("relative_pressure_basis") == "absolute_pressure_over_nominal_760_mmHg"
+
+
+def _needs_true_relative_pressure(blocked):
+    """Return ``blocked(arguments)`` instead of calculating on a placeholder pressure axis.
+
+    BET (multi- and single-point), t-plot, BJH, DH, DFT and HK all read P/P0 as a fraction
+    of the saturation pressure. Langmuir is left alone: scaling the pressure axis changes
+    its b constant but not the monolayer capacity.
+    """
+    def decorate(function):
+        signature = inspect.signature(function)
+
+        @functools.wraps(function)
+        def wrapper(result, *args, **kwargs):
+            if has_nominal_relative_pressure(result):
+                bound = signature.bind(result, *args, **kwargs)
+                bound.apply_defaults()
+                return blocked(bound.arguments)
+            return function(result, *args, **kwargs)
+        return wrapper
+    return decorate
+
+
 def adsorption_points(result: TriStarResult) -> list[IsothermPoint]:
     points = [
         point
@@ -346,6 +382,10 @@ def bet_analysis(
     *,
     use_report_point_selection: bool = True,
 ) -> FitResult:
+    if has_nominal_relative_pressure(result):
+        # The pressure axis is P / 760 mmHg, not P/P0: a BET line through it has no meaning,
+        # whichever points the file marks.
+        return FitResult('BET', NOMINAL_P0_STATUS, 0, p_min, p_max)
     if p_min is None or p_max is None:
         jwgb_points = _jwgb_raw_bet_points(result)
         if jwgb_points:
@@ -359,6 +399,7 @@ def bet_analysis(
     return _bet_analysis_for_range(result, p_min, p_max)
 
 
+@_needs_true_relative_pressure(lambda a: FitResult("Single-point BET", NOMINAL_P0_STATUS, pressure_min=a["target_pressure"], pressure_max=a["target_pressure"]))
 def single_point_bet_analysis(
     result: TriStarResult,
     target_pressure: float | None = None,
@@ -905,6 +946,7 @@ def _absolute_pressure_langmuir_monolayer(result: TriStarResult, rows, selected)
     return 1.0 / slope if slope > 0 else None
 
 
+@_needs_true_relative_pressure(lambda a: FitResult("t-Plot", NOMINAL_P0_STATUS, 0, a["p_min"], a["p_max"]))
 def t_plot_analysis(
     result: TriStarResult,
     p_min: float | None = None,
@@ -936,6 +978,7 @@ def t_plot_analysis(
     return _t_plot_fit_from_points(result, selected, p_min, p_max, thickness_params, thickness_method)
 
 
+@_needs_true_relative_pressure(lambda a: FitResult("t-Plot", NOMINAL_P0_STATUS, 0, a["t_min"], a["t_max"]))
 def t_plot_analysis_by_thickness(
     result: TriStarResult,
     t_min: float,
@@ -1898,6 +1941,7 @@ def _update_bjh_differential_area_from_volume(rows: list[dict[str, float]]) -> N
             row["differential_pore_area_m2_g"] = 4000.0 * float(differential_volume) / diameter
 
 
+@_needs_true_relative_pressure(lambda a: PoreDistributionResult("Dollimore-Heal" if a["dollimore_heal"] else "BJH", a["phase"], NOMINAL_P0_STATUS, 0))
 def bjh_pore_distribution(
     result: TriStarResult,
     phase: str = "desorption",
@@ -2258,6 +2302,7 @@ def micromeritics_vendor_pore_rows(
     return rows
 
 
+@_needs_true_relative_pressure(lambda a: PoreDistributionResult("Dollimore-Heal", a["phase"], NOMINAL_P0_STATUS, 0))
 def dh_pore_distribution(
     result: TriStarResult,
     phase: str = "adsorption",
@@ -2304,6 +2349,7 @@ def dh_pore_distribution(
     )
 
 
+@_needs_true_relative_pressure(lambda a: DftPoreDistributionResult("DFT", a["phase"], NOMINAL_P0_STATUS, 0))
 def dft_pore_distribution(
     result: TriStarResult,
     *,
@@ -2712,6 +2758,7 @@ def calculate_hk_interaction_parameter(
     return HK_DEFAULT_INTERACTION_PARAMETER_ERG_CM4
 
 
+@_needs_true_relative_pressure(lambda a: PoreDistributionResult("Horvath-Kawazoe", "adsorption", NOMINAL_P0_STATUS, 0))
 def horvath_kawazoe_pore_distribution(
     result: TriStarResult,
     *,

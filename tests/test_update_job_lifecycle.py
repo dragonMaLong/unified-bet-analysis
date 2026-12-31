@@ -56,7 +56,6 @@ CHILD_PRELUDE = textwrap.dedent(
         release.wait(10)
         raise OSError('simulated network timeout')
 
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     temp = tempfile.TemporaryDirectory()
     settings = QtCore.QSettings(str(Path(temp.name) / 'settings.ini'), QtCore.QSettings.IniFormat)
 
@@ -88,6 +87,7 @@ class WindowDestroyedDuringUpdateCheckTests(unittest.TestCase):
     def test_close_and_delete_window_while_auto_update_request_is_blocked(self):
         result = run_child(
             '''
+            app = QtWidgets.QApplication([])
             with patch.object(mw, 'check_for_update', blocked_network), \\
                  patch.object(mw, 'AUTO_UPDATE_CHECK_DELAY_MS', 0), \\
                  patch.object(mw.MainWindow, '_initialize_telemetry'), \\
@@ -113,6 +113,7 @@ class WindowDestroyedDuringUpdateCheckTests(unittest.TestCase):
         # the C++ window is then destroyed by the garbage collector at an arbitrary point.
         result = run_child(
             '''
+            app = QtWidgets.QApplication([])
             with patch.object(mw, 'check_for_update', blocked_network), \\
                  patch.object(mw, 'AUTO_UPDATE_CHECK_DELAY_MS', 0), \\
                  patch.object(mw.MainWindow, '_initialize_telemetry'), \\
@@ -137,15 +138,24 @@ class WindowDestroyedDuringUpdateCheckTests(unittest.TestCase):
         # update server is slow.  The interpreter must exit normally, not abort.
         result = run_child(
             '''
+            destroyed = threading.Event()
+
+            class QuickCloseWindow(mw.MainWindow):
+                def show(self):
+                    self.destroyed.connect(lambda: destroyed.set())
+                    super().show()
+                    QtCore.QTimer.singleShot(200, self.close)
+
             with patch.object(mw, 'check_for_update', blocked_network), \\
                  patch.object(mw, 'AUTO_UPDATE_CHECK_DELAY_MS', 0), \\
                  patch.object(mw.MainWindow, '_initialize_telemetry'), \\
-                 patch.object(mw.QtCore, 'QSettings', return_value=settings):
-                window = mw.MainWindow()
-                window.show()
-                pump(0.2)
-                assert started.wait(5), 'update request never started'
-                window.close()
+                 patch.object(mw.QtCore, 'QSettings', return_value=settings), \\
+                 patch.object(mw, 'MainWindow', QuickCloseWindow):
+                exit_code = mw.run(['BET-test'])
+                assert exit_code == 0
+                assert started.is_set(), 'update request never started'
+                assert any(job.is_running() for job in mw.BackgroundNetworkJob.active_jobs()), 'request did not stay blocked'
+                assert destroyed.is_set(), 'window survived application exit'
             print('CHILD OK', flush=True)
             '''
         )
