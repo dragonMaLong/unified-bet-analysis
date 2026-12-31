@@ -199,6 +199,8 @@ class TriStarSmpParser:
         if not isotherm and not handled:
             isotherm = self._parse_asap_isotherm(blocks.get(303, b""), self._payload_size(subsets, 303), po_records, sample, free_space)
             used_asap_point_table = bool(isotherm)
+            if used_asap_point_table and "ASAP 2460" in asap_software:
+                run_conditions = self._asap_2460_gas_conditions(run_conditions, adsorptive_properties, isotherm)
         if not isotherm and not handled:
             isotherm = self._parse_microactive_isotherm(blocks.get(303, b""), self._payload_size(subsets, 303), sample, free_space)
             used_microactive_point_table = bool(isotherm)
@@ -2652,6 +2654,31 @@ class TriStarSmpParser:
             psat_table=[],
         )
 
+    @staticmethod
+    def _asap_2460_gas_conditions(
+        run: RunConditions, props: AdsorptiveProperties | None, isotherm: Sequence[IsothermPoint],
+    ) -> RunConditions:
+        """Gas, temperature and P0 of an ASAP 2460 run that is not nitrogen at 77 K.
+
+        The fixed subset-302 offsets hold unrelated bytes in such files (the gas reads
+        "N2", the temperature 3e-322); subset 320 names the adsorptive actually used.
+        """
+        if props is None or not props.mnemonic or props.mnemonic.upper() == "N2":
+            return run
+        # _temperature_from_text keeps to cryogenic baths; CO2 runs are at 273 K or above.
+        match = re.search(r"@\s*([0-9]+(?:\.[0-9]+)?)\s*K", props.adsorptive or "", flags=re.IGNORECASE)
+        temperature = float(match.group(1)) if match and 50.0 < float(match.group(1)) < 500.0 else None
+        saturation = sorted(
+            point.saturation_pressure_mmHg for point in isotherm if point.saturation_pressure_mmHg
+        )
+        return replace(
+            run,
+            adsorptive_short=props.mnemonic,
+            adsorptive_name=props.adsorptive or run.adsorptive_name,
+            bath_temperature_K=temperature,
+            po_reference_mmHg=saturation[len(saturation) // 2] if saturation else None,
+        )
+
     def _parse_asap_isotherm(
         self,
         block: bytes,
@@ -2665,7 +2692,17 @@ class TriStarSmpParser:
 
         # ASAP 2425 example files include Kr (P0 ~1.7 mmHg) and CO2 at 273 K
         # (P0 ~26000 mmHg); only the 66-byte chain is accepted there.
-        rows = self._scan_asap_point_rows(block, wide_saturation="ASAP 2425" in self._asap_software_text(block))
+        software = self._asap_software_text(block)
+        rows = self._scan_asap_point_rows(block, wide_saturation="ASAP 2425" in software)
+        if len(rows) < 3 and "ASAP 2460" in software:
+            # Not nitrogen at 77 K (CO2 at 273 K: P0 26140.8 mmHg, pressures up to the
+            # 925 mmHg manifold limit). Only an unbroken 66-byte chain with one P0 is
+            # taken. Checked on an ASAP 2460 V3.00 CO2 file against the vendor export:
+            # 39/39 points, quantity within the 5 printed decimals (mmol/g).
+            rows = self._scan_asap_point_rows(block, wide_saturation=True, max_absolute=1000.0)
+            saturation = sorted(row[1] / row[2] for row in rows)
+            if len(rows) < 3 or saturation[-1] > saturation[0] * 1.02:
+                return []
         if len(rows) < 3:
             return []
 
@@ -2696,7 +2733,9 @@ class TriStarSmpParser:
             )
         return points
 
-    def _scan_asap_point_rows(self, block: bytes, wide_saturation: bool = False) -> list[tuple[int, float, float, float]]:
+    def _scan_asap_point_rows(
+        self, block: bytes, wide_saturation: bool = False, max_absolute: float = 800.0,
+    ) -> list[tuple[int, float, float, float]]:
         candidates: list[tuple[int, float, float, float]] = []
         saturation_range = (0.5, 40000.0) if wide_saturation else (700.0, 800.0)
         for rel in range(0, len(block) - 24):
@@ -2705,7 +2744,7 @@ class TriStarSmpParser:
                 math.isfinite(absolute)
                 and math.isfinite(relative)
                 and math.isfinite(raw_internal)
-                and 0.0001 <= absolute <= 800.0
+                and 0.0001 <= absolute <= max_absolute
                 and 1e-9 <= relative <= 1.1
                 and 0.0 <= raw_internal <= 1000.0
             ):
